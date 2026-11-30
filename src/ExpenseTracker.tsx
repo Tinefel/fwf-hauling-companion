@@ -1,5 +1,5 @@
-import { useRef, useState } from 'react'
-import { CameraIcon, CheckCircleIcon, DocumentArrowUpIcon, DocumentTextIcon, EllipsisHorizontalIcon, PencilSquareIcon, PhotoIcon, ReceiptPercentIcon, TrashIcon, TruckIcon } from '@heroicons/react/24/outline'
+import { useState } from 'react'
+import { CameraIcon, CheckCircleIcon, DocumentArrowUpIcon, DocumentTextIcon, PencilSquareIcon, PhotoIcon, ReceiptPercentIcon, TruckIcon } from '@heroicons/react/24/outline'
 import JSZip from 'jszip'
 import * as XLSX from 'xlsx'
 import type { ExtractedReceipt, ReceiptApiResponse, ReceiptTimings } from './receiptTypes'
@@ -483,9 +483,6 @@ function ExpenseTracker({ expenses, onExpensesChange }: ExpenseTrackerProps) {
   const [editingExpenseId, setEditingExpenseId] = useState<string | null>(null)
   const [editingDraft, setEditingDraft] = useState<ExpenseDraft | null>(null)
   const [deleteExpenseId, setDeleteExpenseId] = useState<string | null>(null)
-  const [expenseMenuId, setExpenseMenuId] = useState<string | null>(null)
-  const longPressTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const longPressActivated = useRef(false)
 
   const selectReceipt = async (file: File) => {
     if (isScanning) return
@@ -535,28 +532,6 @@ function ExpenseTracker({ expenses, onExpensesChange }: ExpenseTrackerProps) {
       setReceiptError(error instanceof Error ? error.message : 'Could not save expense locally.')
     }
   }
-  const startEdit = (expense: ExpenseRecord) => {
-    setSelectedExpense(null)
-    setExpenseMenuId(null)
-    setEditingExpenseId(expense.id)
-    setEditingDraft({
-      merchant: expense.merchant,
-      date: expense.date,
-      category: canonicalCategory(expense.category),
-      subtotal: expense.subtotal,
-      gst: expense.gst,
-      pst: expense.pst,
-      total: expense.total,
-      invoiceNumber: expense.invoiceNumber,
-      description: expense.description,
-      paymentMethod: expense.paymentMethod,
-      currency: expense.currency,
-      lineItems: expense.lineItems,
-      attachmentName: expense.attachmentName,
-      attachmentType: expense.attachmentType,
-      attachmentData: expense.attachmentData,
-    })
-  }
   const updateEditingDraft = (field: keyof ExpenseDraft, value: string) => setEditingDraft((current) => current ? { ...current, [field]: value } : current)
   const replaceEditingAttachment = async (file: File) => {
     try {
@@ -586,7 +561,6 @@ function ExpenseTracker({ expenses, onExpensesChange }: ExpenseTrackerProps) {
     try {
       await onExpensesChange(expenses.filter((expense) => expense.id !== deleteExpenseId))
       setDeleteExpenseId(null)
-      setExpenseMenuId(null)
     } catch (error) {
       console.error('Could not save expense deletion locally:', error)
       setReceiptError(error instanceof Error ? error.message : 'Could not save expense deletion locally.')
