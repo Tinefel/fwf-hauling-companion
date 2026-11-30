@@ -26,7 +26,7 @@ export type ExpenseRecord = {
 
 type ExpenseTrackerProps = {
   expenses: ExpenseRecord[]
-  onExpensesChange: (expenses: ExpenseRecord[]) => Promise<void>
+  onExpensesChange: (expenses: ExpenseRecord[], deletedExpenseId?: string) => Promise<void>
 }
 
 type ExpenseDraft = Omit<ExpenseRecord, 'id' | 'createdAt'>
@@ -468,6 +468,7 @@ function ExpenseTracker({ expenses, onExpensesChange }: ExpenseTrackerProps) {
   const [retryFile, setRetryFile] = useState<File | null>(null)
   const [addExpensesExpanded, setAddExpensesExpanded] = useState(false)
   const [overviewExpanded, setOverviewExpanded] = useState(false)
+  const [expandedExpenseIds, setExpandedExpenseIds] = useState<Set<string>>(() => new Set())
   const [monthlySpendingExpanded, setMonthlySpendingExpanded] = useState(false)
   const [merchantSearch, setMerchantSearch] = useState('')
   const [categoryFilter, setCategoryFilter] = useState('All categories')
@@ -532,6 +533,11 @@ function ExpenseTracker({ expenses, onExpensesChange }: ExpenseTrackerProps) {
       setReceiptError(error instanceof Error ? error.message : 'Could not save expense locally.')
     }
   }
+  const startEditingExpense = (expense: ExpenseRecord) => {
+    setReceiptError('')
+    setEditingExpenseId(expense.id)
+    setEditingDraft({ ...expense, category: canonicalCategory(expense.category) })
+  }
   const updateEditingDraft = (field: keyof ExpenseDraft, value: string) => setEditingDraft((current) => current ? { ...current, [field]: value } : current)
   const replaceEditingAttachment = async (file: File) => {
     try {
@@ -559,7 +565,7 @@ function ExpenseTracker({ expenses, onExpensesChange }: ExpenseTrackerProps) {
   const confirmDelete = async () => {
     if (!deleteExpenseId) return
     try {
-      await onExpensesChange(expenses.filter((expense) => expense.id !== deleteExpenseId))
+      await onExpensesChange(expenses.filter((expense) => expense.id !== deleteExpenseId), deleteExpenseId)
       setDeleteExpenseId(null)
     } catch (error) {
       console.error('Could not save expense deletion locally:', error)
@@ -837,6 +843,66 @@ function ExpenseTracker({ expenses, onExpensesChange }: ExpenseTrackerProps) {
         </div>
         <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
           <div className="rounded-2xl bg-amber-50 p-4 ring-1 ring-amber-200"><p className="text-xs font-semibold uppercase tracking-wide text-amber-900">Selected period total</p><p className="mt-1 text-xl font-black text-amber-950">{formatCents(filteredTotal)}</p></div>
+        </div>
+        <div className="mt-5">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-sm font-semibold text-stone-900">Matching expenses ({filteredExpenses.length})</h3>
+            <p className="text-sm font-bold text-amber-900">Total: {formatCents(filteredTotal)}</p>
+          </div>
+          {filteredExpenses.length === 0
+            ? <p className="rounded-2xl bg-stone-50 p-5 text-sm text-stone-500">No expenses match the selected filters.</p>
+            : <div className="space-y-3">{filteredExpenses.map((expense) => (
+              <article key={expense.id} className="grid gap-4 rounded-2xl bg-white p-4 ring-1 ring-stone-200 sm:grid-cols-[minmax(0,1fr)_auto]">
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <h4 className="truncate font-semibold text-stone-900">{expense.merchant || 'Unnamed merchant'}</h4>
+                      <p className="mt-1 text-sm text-stone-600">{dateLabel(expense.date)} <span className="mx-1">·</span> {canonicalCategory(expense.category)}</p>
+                    </div>
+                    <p className="text-lg font-black text-amber-900">{formatAmount(expense.total)}</p>
+                  </div>
+                  <div className="mt-3 flex flex-wrap gap-x-5 gap-y-1 text-sm text-stone-700">
+                    <span>GST: {formatAmount(expense.gst)}</span>
+                    <span>PST: {formatAmount(expense.pst)}</span>
+                  </div>
+                  {expandedExpenseIds.has(expense.id) && (
+                    <div id={`expense-receipt-${expense.id}`} className="mt-3">
+                      {expense.attachmentData
+                        ? <>
+                      {expense.attachmentType.startsWith('image/')
+                        ? <a href={expense.attachmentData} target="_blank" rel="noopener noreferrer" aria-label={`Open full-size receipt for ${expense.merchant || 'unnamed merchant'}`}>
+                            <img src={expense.attachmentData} alt={`Receipt for ${expense.merchant || 'unnamed merchant'}`} className="max-h-32 max-w-full rounded-xl object-contain ring-1 ring-stone-200" />
+                            <span className="mt-1 block text-xs font-semibold text-amber-900">Open full-size receipt</span>
+                          </a>
+                        : <a href={expense.attachmentData} target="_blank" rel="noopener noreferrer" className="text-sm font-semibold text-amber-900 underline">
+                            Open receipt{expense.attachmentName ? `: ${expense.attachmentName}` : ''}
+                          </a>}
+                          </>
+                        : <p className="text-xs text-stone-500">No receipt attached</p>}
+                    </div>
+                  )}
+                </div>
+                <div className="flex items-start gap-2 sm:justify-end">
+                  <button
+                    type="button"
+                    aria-label={`${expandedExpenseIds.has(expense.id) ? 'Collapse' : 'Expand'} receipt for ${expense.merchant || 'unnamed merchant'}`}
+                    aria-expanded={expandedExpenseIds.has(expense.id)}
+                    aria-controls={`expense-receipt-${expense.id}`}
+                    onClick={() => setExpandedExpenseIds((current) => {
+                      const next = new Set(current)
+                      if (next.has(expense.id)) next.delete(expense.id)
+                      else next.add(expense.id)
+                      return next
+                    })}
+                    className="flex h-9 w-9 items-center justify-center rounded-xl bg-stone-100 text-lg font-semibold text-stone-800 hover:bg-stone-200"
+                  >
+                    {expandedExpenseIds.has(expense.id) ? '−' : '+'}
+                  </button>
+                  <button type="button" onClick={() => startEditingExpense(expense)} className="rounded-xl bg-stone-100 px-3 py-2 text-sm font-semibold text-stone-800 hover:bg-stone-200">Edit</button>
+                  <button type="button" onClick={() => { setReceiptError(''); setDeleteExpenseId(expense.id) }} className="rounded-xl bg-red-50 px-3 py-2 text-sm font-semibold text-red-700 hover:bg-red-100">Delete</button>
+                </div>
+              </article>
+            ))}</div>}
         </div>
         </div>}
       </div>

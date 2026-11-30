@@ -15,7 +15,7 @@ import {
 import { importLibrary, setOptions } from '@googlemaps/js-api-loader'
 import ExpenseTracker, { type ExpenseRecord } from './ExpenseTracker'
 import { initializeLocalExpenses, saveLocalExpenses, synchronizeExpenses } from './expenseSync'
-import { ensureAnonymousSession, supabase } from './supabase'
+import { supabase } from './supabase'
 type RouteSummary = {
   loadedDistanceKm: number
   deadheadDistanceKm: number
@@ -459,7 +459,8 @@ function App() {
   const [dropoffSuggestionsVisible, setDropoffSuggestionsVisible] = useState(false)
   const [activePage, setActivePage] = useState<'home' | 'history' | 'expenses' | 'settings'>('home')
   const [expenses, setExpenses] = useState<ExpenseRecord[]>([])
-  const expensesRef = useRef(expenses)
+  const expensesRef = useRef<ExpenseRecord[]>([])
+  const confirmedExpensesRef = useRef<ExpenseRecord[]>([])
   const localExpenseChangeVersionRef = useRef(0)
   const localExpensesReadyRef = useRef<Promise<ExpenseRecord[]> | null>(null)
   const syncExpensesRef = useRef<(() => void) | null>(null)
@@ -483,12 +484,30 @@ function App() {
     return localExpensesReadyRef.current
   }, [])
 
-  const handleExpensesChange = useCallback(async (nextExpenses: ExpenseRecord[]) => {
+  const handleExpensesChange = useCallback(async (nextExpenses: ExpenseRecord[], deletedExpenseId?: string) => {
     await getLocalExpenses()
-    await saveLocalExpenses(nextExpenses, expensesRef.current)
+    const localExpenses = expensesRef.current
+    const confirmedById = new Map(confirmedExpensesRef.current.map((expense) => [expense.id, expense]))
+    const localById = new Map(localExpenses.map((expense) => [expense.id, expense]))
+    const submittedIds = new Set(nextExpenses.map((expense) => expense.id))
+    const deletedIds = new Set(deletedExpenseId ? [deletedExpenseId] : [])
+    const mergedExpenses = nextExpenses.map((expense) => {
+      const local = localById.get(expense.id)
+      const confirmed = confirmedById.get(expense.id)
+      return local && confirmed && JSON.stringify(expense) === JSON.stringify(confirmed)
+        ? local
+        : expense
+    })
+
+    localExpenses.forEach((expense) => {
+      if (!submittedIds.has(expense.id) && !deletedIds.has(expense.id)) {
+        mergedExpenses.push(expense)
+      }
+    })
+
+    await saveLocalExpenses(mergedExpenses, localExpenses, [...deletedIds])
     localExpenseChangeVersionRef.current += 1
-    expensesRef.current = nextExpenses
-    setExpenses(nextExpenses)
+    expensesRef.current = mergedExpenses
     syncExpensesRef.current?.()
   }, [getLocalExpenses])
 
@@ -591,6 +610,7 @@ function App() {
     let active = true
     let syncing = false
     let syncRequested = false
+    let initialSynchronizationComplete = false
     let channel: ReturnType<typeof supabase.channel> | null = null
 
     const synchronize = async () => {
@@ -601,11 +621,8 @@ function App() {
       }
       syncing = true
       const localChangeVersion = localExpenseChangeVersionRef.current
+      const localInitialization = getLocalExpenses()
       try {
-        await getLocalExpenses()
-
-        await ensureAnonymousSession()
-
         if (!channel) {
           channel = supabase
             .channel('fwf-expenses-sync')
@@ -615,21 +632,39 @@ function App() {
               table: 'fwf_expenses',
             }, () => { void synchronize() })
             .subscribe((status) => {
-              if (status === 'SUBSCRIBED') void synchronize()
+              if (status === 'SUBSCRIBED' && initialSynchronizationComplete) void synchronize()
             })
         }
 
-        const synchronizedExpenses = await synchronizeExpenses()
+        const synchronizationResult = await synchronizeExpenses(localInitialization, (snapshot) => {
+          if (!active) return
+          if (localChangeVersion === localExpenseChangeVersionRef.current) {
+            if (snapshot.localExpenses) expensesRef.current = snapshot.localExpenses
+            confirmedExpensesRef.current = snapshot.confirmedExpenses
+            setExpenses(snapshot.confirmedExpenses)
+            setExpensesReady(true)
+            setExpensesLoadError('')
+          } else {
+            syncRequested = true
+          }
+        })
         if (active) {
           if (localChangeVersion === localExpenseChangeVersionRef.current) {
-            expensesRef.current = synchronizedExpenses
-            setExpenses(synchronizedExpenses)
+            expensesRef.current = synchronizationResult.localExpenses
+            confirmedExpensesRef.current = synchronizationResult.confirmedExpenses
+            setExpenses(synchronizationResult.confirmedExpenses)
+            setExpensesReady(true)
+            setExpensesLoadError('')
           } else {
             syncRequested = true
           }
         }
+        initialSynchronizationComplete = true
       } catch (error) {
         console.error('Expense synchronization failed:', error)
+        if (active) {
+          setExpensesLoadError('Could not confirm expenses with Supabase. Check your connection and try again.')
+        }
       } finally {
         syncing = false
         if (active && syncRequested) {
@@ -643,9 +678,6 @@ function App() {
     void getLocalExpenses().then((localExpenses) => {
       if (!localLoadActive) return
       expensesRef.current = localExpenses
-      setExpenses(localExpenses)
-      setExpensesReady(true)
-      setExpensesLoadError('')
     }).catch((error: unknown) => {
       console.error('Could not load saved expenses:', error)
       if (!localLoadActive) return
@@ -1328,11 +1360,19 @@ function App() {
 
         {activePage === 'expenses' && (
           expensesReady
-            ? <ExpenseTracker expenses={expenses} onExpensesChange={handleExpensesChange} />
+            ? <>
+                {expensesLoadError && <p role="alert" className="mb-4 rounded-2xl bg-red-50 p-4 text-sm text-red-800 ring-1 ring-red-200">
+                  {expensesLoadError} Showing the last successfully confirmed expenses.
+                </p>}
+                <ExpenseTracker
+                  expenses={expenses}
+                  onExpensesChange={handleExpensesChange}
+                />
+              </>
             : <section className="rounded-[28px] bg-white p-4 shadow-sm ring-1 ring-stone-200 sm:p-6">
                 <h2 className="text-2xl font-black text-stone-900">Expenses</h2>
                 <p className={`mt-2 text-sm ${expensesLoadError ? 'text-red-700' : 'text-stone-500'}`}>
-                  {expensesLoadError ? `Could not load saved expenses: ${expensesLoadError}` : 'Loading saved expenses…'}
+                  {expensesLoadError ? expensesLoadError : 'Loading confirmed expenses from Supabase…'}
                 </p>
               </section>
         )}

@@ -22,9 +22,220 @@ type RemoteRecord = {
   updated_at: string
 }
 
+type DiagnosticRecord = {
+  id: string
+  date: string
+  total: string
+  deleted: boolean
+}
+
+export type ExpenseSyncDiagnostic = {
+  capturedAt: string
+  localRecordCount: number
+  localActiveCount: number
+  pendingSyncCount: number
+  localActiveTotalCents: number
+  supabaseVisibleRecordCount: number | null
+  supabaseVisibleActiveCount: number | null
+  supabaseVisibleActiveTotalCents: number | null
+  missingRemotelyCount: number | null
+  missingLocallyCount: number | null
+  missingEitherSideCount: number | null
+  localOnly: { fingerprint: string; pending: boolean }[] | null
+  remoteOnly: { fingerprint: string; pending: boolean }[] | null
+  sameIdMismatch: { fingerprint: string; pending: boolean }[] | null
+  errors: string[]
+}
+
 const nextTimestamp = (previous?: string) => {
   const previousTimestamp = previous ? Date.parse(previous) : 0
   return new Date(Math.max(Date.now(), Number.isFinite(previousTimestamp) ? previousTimestamp + 1 : 0)).toISOString()
+}
+
+const diagnosticAmountInCents = (value: string) => {
+  const normalized = value.trim()
+  if (!normalized || !Number.isFinite(Number(normalized))) return 0
+  const match = /^([+-]?)(\d*)(?:\.(\d*))?(?:e([+-]?\d+))?$/i.exec(normalized)
+  if (!match) return 0
+  const [, sign, integerPart, fractionPart = '', exponentPart = '0'] = match
+  const digits = `${integerPart || '0'}${fractionPart}`.replace(/^0+(?=\d)/, '')
+  const centsScale = 2 - fractionPart.length + Number(exponentPart)
+  let cents: bigint
+  if (centsScale >= 0) {
+    cents = BigInt(digits) * (10n ** BigInt(centsScale))
+  } else {
+    const divisor = 10n ** BigInt(-centsScale)
+    const amount = BigInt(digits)
+    cents = amount / divisor
+    if ((amount % divisor) * 2n >= divisor) cents += 1n
+  }
+  const result = Number(cents) * (sign === '-' ? -1 : 1)
+  return Number.isSafeInteger(result) ? result : 0
+}
+
+const readDiagnosticRecords = async () => {
+  if (typeof indexedDB.databases !== 'function') {
+    throw new Error('This browser cannot verify whether the local expense database already exists')
+  }
+  const databases = await indexedDB.databases()
+  if (!databases.some((database) => database.name === DATABASE_NAME)) {
+    throw new Error('The local expense database does not exist')
+  }
+
+  const database = await new Promise<IDBDatabase>((resolve, reject) => {
+    const request = indexedDB.open(DATABASE_NAME)
+    request.onupgradeneeded = () => request.transaction?.abort()
+    request.onsuccess = () => resolve(request.result)
+    request.onerror = () => reject(new Error('Could not open the existing local expense database'))
+    request.onblocked = () => reject(new Error('The local expense database is blocked'))
+  })
+
+  if (!database.objectStoreNames.contains(RECORDS_STORE) || !database.objectStoreNames.contains(OUTBOX_STORE)) {
+    database.close()
+    throw new Error('Expected local expense stores were not found')
+  }
+
+  return new Promise<{ records: DiagnosticRecord[]; outbox: DiagnosticRecord[] }>((resolve, reject) => {
+    const transaction = database.transaction([RECORDS_STORE, OUTBOX_STORE], 'readonly')
+    const result = { records: [] as DiagnosticRecord[], outbox: [] as DiagnosticRecord[] }
+    let finished = false
+
+    const fail = () => {
+      if (finished) return
+      finished = true
+      database.close()
+      reject(new Error('Could not read local expense records'))
+    }
+
+    const scan = (storeName: string, destination: DiagnosticRecord[]) => {
+      const request = transaction.objectStore(storeName).openCursor()
+      request.onerror = fail
+      request.onsuccess = () => {
+        const cursor = request.result
+        if (!cursor) return
+        const local = cursor.value as LocalRecord
+        destination.push({
+          id: local.id,
+          date: local.expense.date,
+          total: local.expense.total,
+          deleted: local.deleted,
+        })
+        cursor.continue()
+      }
+    }
+
+    transaction.oncomplete = () => {
+      if (finished) return
+      finished = true
+      database.close()
+      resolve(result)
+    }
+    transaction.onerror = fail
+    transaction.onabort = fail
+    scan(RECORDS_STORE, result.records)
+    scan(OUTBOX_STORE, result.outbox)
+  })
+}
+
+const fingerprintId = async (id: string) => {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(id))
+  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('')
+}
+
+export const collectExpenseSyncDiagnostic = async (): Promise<ExpenseSyncDiagnostic> => {
+  const localSnapshot = await readDiagnosticRecords()
+  const localById = new Map(localSnapshot.records.map((record) => [record.id, record]))
+  const pendingById = new Set(localSnapshot.outbox.map((record) => record.id))
+  const localActive = localSnapshot.records.filter((record) => !record.deleted)
+  const remoteRecords: DiagnosticRecord[] = []
+  const errors: string[] = []
+  let lastId: string | null = null
+  let remoteReadComplete = false
+
+  try {
+    while (true) {
+      let query = supabase
+        .from(EXPENSES_TABLE)
+        .select('id, date:record->>date, total:record->>total, deleted')
+        .order('id', { ascending: true })
+        .limit(REMOTE_PAGE_SIZE)
+      if (lastId !== null) query = query.gt('id', lastId)
+
+      const { data, error } = await query
+      if (error) throw new Error('Supabase read failed')
+      const page = data as unknown as Omit<DiagnosticRecord, 'updatedAt'>[]
+      if (page.length === 0) {
+        remoteReadComplete = true
+        break
+      }
+      remoteRecords.push(...page.map((record) => ({
+        id: record.id,
+        date: record.date ?? '',
+        total: record.total ?? '',
+        deleted: record.deleted,
+      })))
+      const nextId = page[page.length - 1].id
+      if (!nextId || (lastId !== null && nextId <= lastId)) {
+        throw new Error('Supabase pagination did not advance')
+      }
+      lastId = nextId
+    }
+  } catch {
+    errors.push('Could not complete the read-only Supabase query using this phone’s existing session.')
+  }
+
+  const remoteById = new Map(remoteRecords.map((record) => [record.id, record]))
+  const remoteActive = remoteRecords.filter((record) => !record.deleted)
+  const localOnly = remoteReadComplete
+    ? localActive.filter((record) => !remoteById.has(record.id) || remoteById.get(record.id)?.deleted)
+    : []
+  const remoteOnly = remoteReadComplete
+    ? remoteActive.filter((record) => !localById.has(record.id) || localById.get(record.id)?.deleted)
+    : []
+  const sameIdMismatch = remoteReadComplete
+    ? localActive.filter((local) => {
+      const remote = remoteById.get(local.id)
+      return remote && !remote.deleted && (
+        local.date !== remote.date
+        || diagnosticAmountInCents(local.total) !== diagnosticAmountInCents(remote.total)
+      )
+    })
+    : []
+
+  return {
+    capturedAt: new Date().toISOString(),
+    localRecordCount: localSnapshot.records.length,
+    localActiveCount: localActive.length,
+    pendingSyncCount: localSnapshot.outbox.length,
+    localActiveTotalCents: localActive.reduce((total, record) => total + diagnosticAmountInCents(record.total), 0),
+    supabaseVisibleRecordCount: remoteReadComplete ? remoteRecords.length : null,
+    supabaseVisibleActiveCount: remoteReadComplete ? remoteActive.length : null,
+    supabaseVisibleActiveTotalCents: remoteReadComplete
+      ? remoteActive.reduce((total, record) => total + diagnosticAmountInCents(record.total), 0)
+      : null,
+    missingRemotelyCount: remoteReadComplete ? localOnly.length : null,
+    missingLocallyCount: remoteReadComplete ? remoteOnly.length : null,
+    missingEitherSideCount: remoteReadComplete ? localOnly.length + remoteOnly.length : null,
+    localOnly: remoteReadComplete
+      ? await Promise.all(localOnly.map(async (record) => ({
+        fingerprint: await fingerprintId(record.id),
+        pending: pendingById.has(record.id),
+      })))
+      : null,
+    remoteOnly: remoteReadComplete
+      ? await Promise.all(remoteOnly.map(async (record) => ({
+        fingerprint: await fingerprintId(record.id),
+        pending: pendingById.has(record.id),
+      })))
+      : null,
+    sameIdMismatch: remoteReadComplete
+      ? await Promise.all(sameIdMismatch.map(async (record) => ({
+        fingerprint: await fingerprintId(record.id),
+        pending: pendingById.has(record.id),
+      })))
+      : null,
+    errors,
+  }
 }
 
 const openDatabase = () => new Promise<IDBDatabase>((resolve, reject) => {
@@ -93,12 +304,15 @@ export const initializeLocalExpenses = async (legacyExpenses: ExpenseRecord[]) =
     .map((record) => record.expense)
 }
 
-export const saveLocalExpenses = async (nextExpenses: ExpenseRecord[], previousExpenses: ExpenseRecord[]) => {
+export const saveLocalExpenses = async (
+  nextExpenses: ExpenseRecord[],
+  previousExpenses: ExpenseRecord[],
+  deletedExpenseIds: string[] = [],
+) => {
   await updateLocalStores((records, outbox) => {
     const request = records.getAll()
     request.onsuccess = () => {
       const current = new Map((request.result as LocalRecord[]).map((record) => [record.id, record]))
-      const next = new Map(nextExpenses.map((expense) => [expense.id, expense]))
 
       nextExpenses.forEach((expense) => {
         const saved = current.get(expense.id)
@@ -109,8 +323,9 @@ export const saveLocalExpenses = async (nextExpenses: ExpenseRecord[], previousE
         outbox.put(localRecord)
       })
 
+      const deletedIds = new Set(deletedExpenseIds)
       previousExpenses.forEach((expense) => {
-        if (next.has(expense.id)) return
+        if (!deletedIds.has(expense.id)) return
         const saved = current.get(expense.id)
         const localRecord: LocalRecord = {
           id: expense.id,
@@ -151,25 +366,59 @@ const blobToDataUrl = (blob: Blob) => new Promise<string>((resolve, reject) => {
 
 const getRemoteExpenses = async () => {
   const expenses: RemoteRecord[] = []
+  const seenIds = new Set<string>()
   let lastId: string | null = null
+  let expectedTotalCount: number | null = null
 
   while (true) {
     let query = supabase
       .from(EXPENSES_TABLE)
-      .select('id, record, receipt_path, deleted, updated_at')
+      .select(
+        'id, record, receipt_path, deleted, updated_at',
+        lastId === null ? { count: 'exact' } : undefined,
+      )
       .order('id', { ascending: true })
       .limit(REMOTE_PAGE_SIZE)
     if (lastId) query = query.gt('id', lastId)
 
-    const { data, error } = await query
+    const { data, error, count } = await query
     if (error) throw error
-    const page = data as unknown as RemoteRecord[]
-    expenses.push(...page)
-    if (page.length < REMOTE_PAGE_SIZE) break
-    lastId = page[page.length - 1].id
-  }
+    if (!Array.isArray(data)) {
+      throw new Error('Supabase returned an incomplete expense snapshot')
+    }
+    if (expectedTotalCount === null) {
+      if (count === null || !Number.isSafeInteger(count) || count < 0) {
+        throw new Error('Supabase returned an incomplete expense snapshot')
+      }
+      expectedTotalCount = count
+    } else if (count !== null) {
+      throw new Error('Supabase returned an unexpected count for a later page')
+    }
 
-  return expenses
+    const page = data as unknown as RemoteRecord[]
+    for (const record of page) {
+      if (
+        typeof record.id !== 'string'
+        || !record.id
+        || (lastId !== null && record.id <= lastId)
+        || seenIds.has(record.id)
+      ) {
+        throw new Error('Supabase expense pagination did not advance consistently')
+      }
+      seenIds.add(record.id)
+    }
+    expenses.push(...page)
+    if (expenses.length === expectedTotalCount) return expenses
+    if (expenses.length > expectedTotalCount || page.length === 0) {
+      throw new Error('Supabase returned an incomplete expense snapshot')
+    }
+
+    const nextId = page[page.length - 1].id
+    if (!nextId || (lastId !== null && nextId <= lastId)) {
+      throw new Error('Supabase expense pagination did not advance')
+    }
+    lastId = nextId
+  }
 }
 
 const getReceiptPath = (id: string) => `${id}/receipt`
@@ -252,24 +501,52 @@ const uploadPendingRecord = async (local: LocalRecord) => {
   await removeOutboxIfUnchanged(local)
 }
 
-export const synchronizeExpenses = async () => {
+export const synchronizeExpenses = async (
+  localInitialization: Promise<ExpenseRecord[]>,
+  onConfirmedSnapshot?: (result: { localExpenses?: ExpenseRecord[]; confirmedExpenses: ExpenseRecord[] }) => void,
+) => {
   await ensureAnonymousSession()
   const remoteRecords = await getRemoteExpenses()
+  const toConfirmedExpenses = (records: RemoteRecord[], localById?: Map<string, LocalRecord>) =>
+    records
+      .filter((record) => !record.deleted)
+      .map((record) => {
+        const local = localById?.get(record.id)
+        return {
+          ...(local?.expense ?? {}),
+          ...record.record,
+          id: record.id,
+          attachmentData: local?.expense.attachmentData ?? '',
+        }
+      })
+
+  const publishSnapshot = (result: { localExpenses?: ExpenseRecord[]; confirmedExpenses: ExpenseRecord[] }) => {
+    if (onConfirmedSnapshot) onConfirmedSnapshot(result)
+  }
+  publishSnapshot({ confirmedExpenses: toConfirmedExpenses(remoteRecords) })
+
+  await localInitialization
   const localRecords = await readAll<LocalRecord>(RECORDS_STORE)
   const pendingRecords = await readAll<LocalRecord>(OUTBOX_STORE)
   const localById = new Map(localRecords.map((record) => [record.id, record]))
   const pendingById = new Map(pendingRecords.map((record) => [record.id, record]))
   const remoteById = new Map(remoteRecords.map((record) => [record.id, record]))
+  publishSnapshot({
+    localExpenses: localRecords.filter((record) => !record.deleted).map((record) => record.expense),
+    confirmedExpenses: toConfirmedExpenses(remoteRecords, localById),
+  })
 
-  for (const remote of remoteRecords) {
-    if (pendingById.has(remote.id)) continue
-    const local = localById.get(remote.id)
-    if (local && local.updatedAt > remote.updated_at) {
-      await updateLocalStores((_records, outbox) => outbox.put(local))
-      pendingById.set(local.id, local)
-      continue
-    }
-    await storeRemoteRecord(remote, local)
+  for (let index = 0; index < remoteRecords.length; index += 4) {
+    await Promise.all(remoteRecords.slice(index, index + 4).map(async (remote) => {
+      if (pendingById.has(remote.id)) return
+      const local = localById.get(remote.id)
+      if (local && local.updatedAt > remote.updated_at) {
+        await updateLocalStores((_records, outbox) => outbox.put(local))
+        pendingById.set(local.id, local)
+        return
+      }
+      await storeRemoteRecord(remote, local)
+    }))
   }
 
   for (const local of localRecords) {
@@ -279,22 +556,35 @@ export const synchronizeExpenses = async () => {
   }
 
   const queuedRecords = await readAll<LocalRecord>(OUTBOX_STORE)
-  for (const local of queuedRecords) {
-    await uploadPendingRecord(local)
+  for (let index = 0; index < queuedRecords.length; index += 4) {
+    await Promise.all(queuedRecords.slice(index, index + 4).map(uploadPendingRecord))
   }
 
-  const latestRemoteRecords = await getRemoteExpenses()
+  const latestRemoteRecords = queuedRecords.length > 0
+    ? await getRemoteExpenses()
+    : remoteRecords
   const latestLocalRecords = await readAll<LocalRecord>(RECORDS_STORE)
   const remainingOutbox = await readAll<LocalRecord>(OUTBOX_STORE)
   const latestLocalById = new Map(latestLocalRecords.map((record) => [record.id, record]))
   const remainingOutboxIds = new Set(remainingOutbox.map((record) => record.id))
-  for (const remote of latestRemoteRecords) {
-    const local = latestLocalById.get(remote.id)
-    if (remainingOutboxIds.has(remote.id) || (local && local.updatedAt > remote.updated_at)) continue
-    await storeRemoteRecord(remote, local)
+  for (let index = 0; index < latestRemoteRecords.length; index += 4) {
+    await Promise.all(latestRemoteRecords.slice(index, index + 4).map(async (remote) => {
+      const local = latestLocalById.get(remote.id)
+      if (remainingOutboxIds.has(remote.id) || (local && local.updatedAt > remote.updated_at)) return
+      await storeRemoteRecord(remote, local)
+    }))
   }
 
-  return (await readAll<LocalRecord>(RECORDS_STORE))
-    .filter((record) => !record.deleted)
-    .map((record) => record.expense)
+  const finalLocalRecords = await readAll<LocalRecord>(RECORDS_STORE)
+  const finalLocalById = new Map(finalLocalRecords.map((record) => [record.id, record]))
+  const confirmedExpenses = toConfirmedExpenses(latestRemoteRecords, finalLocalById)
+
+  const result = {
+    localExpenses: finalLocalRecords
+      .filter((record) => !record.deleted)
+      .map((record) => record.expense),
+    confirmedExpenses,
+  }
+  publishSnapshot(result)
+  return result
 }
