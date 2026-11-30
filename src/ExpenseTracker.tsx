@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useState, type MouseEvent } from 'react'
 import { CameraIcon, CheckCircleIcon, DocumentArrowUpIcon, DocumentTextIcon, PencilSquareIcon, PhotoIcon, ReceiptPercentIcon, TruckIcon } from '@heroicons/react/24/outline'
 import JSZip from 'jszip'
 import * as XLSX from 'xlsx'
@@ -329,6 +329,50 @@ const attachmentFromDataUrl = (dataUrl: string, fallbackType: string) => {
     ? Uint8Array.from(binary, (character) => character.charCodeAt(0))
     : new TextEncoder().encode(binary)
   return { bytes, mimeType, blob: new Blob([bytes], { type: mimeType }) }
+}
+function ImageReceiptPreview({ expense }: { expense: ExpenseRecord }) {
+  const [error, setError] = useState('')
+  const openOriginal = (event: MouseEvent<HTMLAnchorElement>) => {
+    setError('')
+    try {
+      const { blob } = attachmentFromDataUrl(expense.attachmentData, expense.attachmentType)
+      const url = URL.createObjectURL(blob)
+      event.currentTarget.href = url
+      window.setTimeout(() => URL.revokeObjectURL(url), 60_000)
+    } catch (reason) {
+      event.preventDefault()
+      console.error('Could not open original receipt:', reason)
+      setError(reason instanceof Error ? reason.message : 'Could not open the original receipt.')
+    }
+  }
+  const handleImageError = () => {
+    const message = 'The receipt preview could not be displayed. Try opening the original receipt.'
+    console.error('Could not display receipt preview:', expense.id)
+    setError(message)
+  }
+
+  return (
+    <>
+      <a
+        href="#receipt"
+        target="_blank"
+        rel="noopener noreferrer"
+        aria-label={`Open full-size receipt for ${expense.merchant || 'unnamed merchant'}`}
+        onClick={openOriginal}
+      >
+        <img
+          src={expense.attachmentData}
+          alt={`Receipt for ${expense.merchant || 'unnamed merchant'}`}
+          loading="lazy"
+          decoding="async"
+          onError={handleImageError}
+          className="max-h-32 max-w-full rounded-xl object-contain ring-1 ring-stone-200"
+        />
+        <span className="mt-1 block text-xs font-semibold text-amber-900">Open full-size receipt</span>
+      </a>
+      {error && <p role="alert" className="mt-2 text-sm text-red-700">{error}</p>}
+    </>
+  )
 }
 const receiptFilenamePart = (value: string) => value
   .normalize('NFKD')
@@ -782,7 +826,7 @@ function ExpenseTracker({ expenses, onExpensesChange }: ExpenseTrackerProps) {
         <label className="rounded-2xl bg-stone-50 p-3 ring-1 ring-stone-200 sm:col-span-2"><span className="mb-2 block text-sm font-semibold">Description / Notes</span><textarea value={editingDraft.description} onChange={(event) => updateEditingDraft('description', event.target.value)} rows={3} className="w-full rounded-2xl border border-stone-300 bg-white px-4 py-3 outline-none" /></label>
         <label className="rounded-2xl bg-stone-50 p-3 ring-1 ring-stone-200 sm:col-span-2"><span className="mb-2 block text-sm font-semibold">Receipt photo or document</span><input type="file" accept="image/jpeg,image/png,image/heic,image/heif,.heic,.heif,application/pdf,.pdf" onChange={(event) => event.target.files?.[0] && void replaceEditingAttachment(event.target.files[0])} className="block w-full text-sm text-stone-700" /><span className="mt-2 block text-xs text-stone-500">Attached: {editingDraft.attachmentName || 'None'}</span></label>
       </div>
-      {editingDraft.attachmentData && <div className="mt-4 overflow-hidden rounded-2xl bg-stone-100 ring-1 ring-stone-200">{editingDraft.attachmentType === 'application/pdf' ? <iframe title={editingDraft.attachmentName} src={editingDraft.attachmentData} className="h-[min(70vh,720px)] w-full" /> : <img src={editingDraft.attachmentData} alt={editingDraft.attachmentName} className="max-h-[720px] w-full object-contain" />}</div>}
+      {editingDraft.attachmentData && <div className="mt-4 overflow-hidden rounded-2xl bg-stone-100 ring-1 ring-stone-200">{editingDraft.attachmentType === 'application/pdf' ? <iframe title={editingDraft.attachmentName} src={editingDraft.attachmentData} className="h-[min(70vh,720px)] w-full" /> : <img src={editingDraft.attachmentData} alt={editingDraft.attachmentName} loading="lazy" decoding="async" className="max-h-[720px] w-full object-contain" />}</div>}
       <div className="mt-5 flex flex-wrap items-center gap-3"><button type="button" onClick={cancelEdit} className="rounded-2xl bg-stone-200 px-4 py-3 text-sm font-semibold text-stone-800">Cancel</button><button type="button" onClick={saveEditedExpense} className="flex items-center gap-2 rounded-2xl bg-amber-900 px-4 py-3 text-sm font-semibold text-white"><CheckCircleIcon className="h-5 w-5" />Save Changes</button></div>
     </section>
   )
@@ -792,7 +836,7 @@ function ExpenseTracker({ expenses, onExpensesChange }: ExpenseTrackerProps) {
       <button type="button" onClick={() => setSelectedExpense(null)} className="mb-5 text-sm font-semibold text-amber-900">Back to Expenses</button>
       <h2 className="mb-5 text-2xl font-black text-stone-900">{selectedExpense.merchant || 'Unnamed merchant'}</h2>
       <div className="grid gap-3 sm:grid-cols-2">{[['Date', dateLabel(selectedExpense.date)], ['Category', canonicalCategory(selectedExpense.category)], ['Subtotal', formatAmount(selectedExpense.subtotal)], ['GST', formatAmount(selectedExpense.gst)], ['PST', formatAmount(selectedExpense.pst)], ['Total', formatAmount(selectedExpense.total)], ['Payment method', selectedExpense.paymentMethod || '—'], ['Currency', selectedExpense.currency || '—'], ['Receipt number', selectedExpense.invoiceNumber || '—'], ['Description', selectedExpense.description || '—'], ['Line items', selectedExpense.lineItems || '—']].map(([label, value]) => <div key={label} className="rounded-2xl bg-stone-50 p-3 ring-1 ring-stone-200"><p className="text-xs font-semibold text-stone-500">{label}</p><p className="mt-1 whitespace-pre-wrap text-sm font-semibold text-stone-900">{value}</p></div>)}</div>
-      <div className="mt-5 overflow-hidden rounded-2xl bg-stone-100 ring-1 ring-stone-200">{selectedExpense.attachmentType === 'application/pdf' ? <iframe title={selectedExpense.attachmentName} src={selectedExpense.attachmentData} className="h-[min(70vh,720px)] w-full" /> : <img src={selectedExpense.attachmentData} alt={selectedExpense.attachmentName} className="max-h-[720px] w-full object-contain" />}</div>
+      <div className="mt-5 overflow-hidden rounded-2xl bg-stone-100 ring-1 ring-stone-200">{selectedExpense.attachmentType === 'application/pdf' ? <iframe title={selectedExpense.attachmentName} src={selectedExpense.attachmentData} className="h-[min(70vh,720px)] w-full" /> : <img src={selectedExpense.attachmentData} alt={selectedExpense.attachmentName} loading="lazy" decoding="async" className="max-h-[720px] w-full object-contain" />}</div>
       <p className="mt-2 text-xs text-stone-500">Attached: {selectedExpense.attachmentName}</p>
     </section>
   )
@@ -869,11 +913,8 @@ function ExpenseTracker({ expenses, onExpensesChange }: ExpenseTrackerProps) {
                     <div id={`expense-receipt-${expense.id}`} className="mt-3">
                       {expense.attachmentData
                         ? <>
-                      {expense.attachmentType.startsWith('image/')
-                        ? <a href={expense.attachmentData} target="_blank" rel="noopener noreferrer" aria-label={`Open full-size receipt for ${expense.merchant || 'unnamed merchant'}`}>
-                            <img src={expense.attachmentData} alt={`Receipt for ${expense.merchant || 'unnamed merchant'}`} className="max-h-32 max-w-full rounded-xl object-contain ring-1 ring-stone-200" />
-                            <span className="mt-1 block text-xs font-semibold text-amber-900">Open full-size receipt</span>
-                          </a>
+                      {expense.attachmentType?.startsWith('image/')
+                        ? <ImageReceiptPreview expense={expense} />
                         : <a href={expense.attachmentData} target="_blank" rel="noopener noreferrer" className="text-sm font-semibold text-amber-900 underline">
                             Open receipt{expense.attachmentName ? `: ${expense.attachmentName}` : ''}
                           </a>}
