@@ -6,6 +6,7 @@ const DATABASE_VERSION = 1
 const RECORDS_STORE = 'records'
 const OUTBOX_STORE = 'outbox'
 const EXPENSES_TABLE = 'fwf_expenses'
+const REMOTE_PAGE_SIZE = 1000
 type LocalRecord = {
   id: string
   expense: ExpenseRecord
@@ -149,11 +150,26 @@ const blobToDataUrl = (blob: Blob) => new Promise<string>((resolve, reject) => {
 })
 
 const getRemoteExpenses = async () => {
-  const { data, error } = await supabase
-    .from(EXPENSES_TABLE)
-    .select('id, record, receipt_path, deleted, updated_at')
-  if (error) throw error
-  return data as unknown as RemoteRecord[]
+  const expenses: RemoteRecord[] = []
+  let lastId: string | null = null
+
+  while (true) {
+    let query = supabase
+      .from(EXPENSES_TABLE)
+      .select('id, record, receipt_path, deleted, updated_at')
+      .order('id', { ascending: true })
+      .limit(REMOTE_PAGE_SIZE)
+    if (lastId) query = query.gt('id', lastId)
+
+    const { data, error } = await query
+    if (error) throw error
+    const page = data as unknown as RemoteRecord[]
+    expenses.push(...page)
+    if (page.length < REMOTE_PAGE_SIZE) break
+    lastId = page[page.length - 1].id
+  }
+
+  return expenses
 }
 
 const getReceiptPath = (id: string) => `${id}/receipt`
@@ -171,10 +187,16 @@ const storeRemoteRecord = async (remote: RemoteRecord, existing?: LocalRecord) =
     expense.attachmentData = await blobToDataUrl(data)
   }
   await updateLocalStores((records, outbox) => {
-    const request = outbox.get(remote.id)
-    request.onsuccess = () => {
-      const pending = request.result as LocalRecord | undefined
-      if (pending && pending.updatedAt >= remote.updated_at) return
+    const localRequest = records.get(remote.id)
+    const outboxRequest = outbox.get(remote.id)
+    const saveIfCurrent = () => {
+      if (localRequest.readyState !== 'done' || outboxRequest.readyState !== 'done') return
+      const current = localRequest.result as LocalRecord | undefined
+      const pending = outboxRequest.result as LocalRecord | undefined
+      if (
+        (pending && pending.updatedAt >= remote.updated_at)
+        || (current && current.updatedAt >= remote.updated_at)
+      ) return
       records.put({
         id: remote.id,
         expense,
@@ -183,6 +205,8 @@ const storeRemoteRecord = async (remote: RemoteRecord, existing?: LocalRecord) =
       } satisfies LocalRecord)
       outbox.delete(remote.id)
     }
+    localRequest.onsuccess = saveIfCurrent
+    outboxRequest.onsuccess = saveIfCurrent
   })
 }
 

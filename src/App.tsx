@@ -458,11 +458,13 @@ function App() {
   const [pickupSuggestionsVisible, setPickupSuggestionsVisible] = useState(false)
   const [dropoffSuggestionsVisible, setDropoffSuggestionsVisible] = useState(false)
   const [activePage, setActivePage] = useState<'home' | 'history' | 'expenses' | 'settings'>('home')
-  const [expenses, setExpenses] = useState<ExpenseRecord[]>(() => readJson<ExpenseRecord[]>(STORAGE_KEYS.expenses, []))
+  const [expenses, setExpenses] = useState<ExpenseRecord[]>([])
   const expensesRef = useRef(expenses)
-  const initialExpensesRef = useRef(expenses)
+  const localExpenseChangeVersionRef = useRef(0)
   const localExpensesReadyRef = useRef<Promise<ExpenseRecord[]> | null>(null)
   const syncExpensesRef = useRef<(() => void) | null>(null)
+  const [expensesReady, setExpensesReady] = useState(false)
+  const [expensesLoadError, setExpensesLoadError] = useState('')
   const [routeSummary, setRouteSummary] = useState<RouteSummary>(DEFAULT_ROUTE_SUMMARY)
   const [searchTerm, setSearchTerm] = useState('')
   const [isCalculating, setIsCalculating] = useState(false)
@@ -484,6 +486,7 @@ function App() {
   const handleExpensesChange = useCallback(async (nextExpenses: ExpenseRecord[]) => {
     await getLocalExpenses()
     await saveLocalExpenses(nextExpenses, expensesRef.current)
+    localExpenseChangeVersionRef.current += 1
     expensesRef.current = nextExpenses
     setExpenses(nextExpenses)
     syncExpensesRef.current?.()
@@ -587,17 +590,19 @@ function App() {
   useEffect(() => {
     let active = true
     let syncing = false
+    let syncRequested = false
     let channel: ReturnType<typeof supabase.channel> | null = null
 
     const synchronize = async () => {
-      if (!active || syncing) return
+      if (!active) return
+      if (syncing) {
+        syncRequested = true
+        return
+      }
       syncing = true
+      const localChangeVersion = localExpenseChangeVersionRef.current
       try {
-        const localExpenses = await getLocalExpenses()
-        if (expensesRef.current === initialExpensesRef.current) {
-          expensesRef.current = localExpenses
-          setExpenses(localExpenses)
-        }
+        await getLocalExpenses()
 
         await ensureAnonymousSession()
 
@@ -608,25 +613,44 @@ function App() {
               event: '*',
               schema: 'public',
               table: 'fwf_expenses',
-            }, () => {
-              if (!syncing) void synchronize()
-            })
+            }, () => { void synchronize() })
             .subscribe((status) => {
-              if (status === 'SUBSCRIBED' && !syncing) void synchronize()
+              if (status === 'SUBSCRIBED') void synchronize()
             })
         }
 
         const synchronizedExpenses = await synchronizeExpenses()
         if (active) {
-          expensesRef.current = synchronizedExpenses
-          setExpenses(synchronizedExpenses)
+          if (localChangeVersion === localExpenseChangeVersionRef.current) {
+            expensesRef.current = synchronizedExpenses
+            setExpenses(synchronizedExpenses)
+          } else {
+            syncRequested = true
+          }
         }
       } catch (error) {
         console.error('Expense synchronization failed:', error)
       } finally {
         syncing = false
+        if (active && syncRequested) {
+          syncRequested = false
+          window.setTimeout(() => { void synchronize() }, 0)
+        }
       }
     }
+
+    let localLoadActive = true
+    void getLocalExpenses().then((localExpenses) => {
+      if (!localLoadActive) return
+      expensesRef.current = localExpenses
+      setExpenses(localExpenses)
+      setExpensesReady(true)
+      setExpensesLoadError('')
+    }).catch((error: unknown) => {
+      console.error('Could not load saved expenses:', error)
+      if (!localLoadActive) return
+      setExpensesLoadError(error instanceof Error ? error.message : 'Could not load saved expenses.')
+    })
 
     const retrySynchronization = () => { void synchronize() }
     window.addEventListener('online', retrySynchronization)
@@ -636,6 +660,7 @@ function App() {
 
     return () => {
       active = false
+      localLoadActive = false
       window.removeEventListener('online', retrySynchronization)
       window.clearInterval(retryTimer)
       syncExpensesRef.current = null
@@ -1302,7 +1327,14 @@ function App() {
         )}
 
         {activePage === 'expenses' && (
-          <ExpenseTracker expenses={expenses} onExpensesChange={handleExpensesChange} />
+          expensesReady
+            ? <ExpenseTracker expenses={expenses} onExpensesChange={handleExpensesChange} />
+            : <section className="rounded-[28px] bg-white p-4 shadow-sm ring-1 ring-stone-200 sm:p-6">
+                <h2 className="text-2xl font-black text-stone-900">Expenses</h2>
+                <p className={`mt-2 text-sm ${expensesLoadError ? 'text-red-700' : 'text-stone-500'}`}>
+                  {expensesLoadError ? `Could not load saved expenses: ${expensesLoadError}` : 'Loading saved expenses…'}
+                </p>
+              </section>
         )}
 
         <nav className="sticky bottom-3 mt-4 grid grid-cols-4 gap-2 rounded-2xl bg-white p-2 shadow-sm ring-1 ring-stone-200">

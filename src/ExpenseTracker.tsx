@@ -290,7 +290,6 @@ const formatCurrencyColumns = (sheet: XLSX.WorkSheet, columns: number[], rows: n
 }
 const dateLabel = (value: string) => value ? new Date(`${value}T00:00:00`).toLocaleDateString('en-CA', { dateStyle: 'medium' }) : '—'
 const monthLabel = (value: string) => value === 'Unknown date' ? value : new Date(`${value}-01T00:00:00`).toLocaleDateString('en-CA', { month: 'long', year: 'numeric' })
-const expenseTotal = (expense: ExpenseRecord) => Number.isFinite(Number(expense.total)) ? Number(expense.total) : 0
 const isValidExpenseDate = (value: string) => {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false
   const date = new Date(`${value}T00:00:00Z`)
@@ -615,7 +614,7 @@ function ExpenseTracker({ expenses, onExpensesChange }: ExpenseTrackerProps) {
     if (yearFilter && expense.date.slice(0, 4) !== yearFilter) return false
     return true
   }))
-  const filteredTotal = filteredExpenses.reduce((sum, expense) => sum + expenseTotal(expense), 0)
+  const filteredTotal = filteredExpenses.reduce((sum, expense) => sum + amountInCents(expense.total), 0)
   const categoryGroups = CATEGORIES.map((category) => {
     const items = filteredExpenses.filter((expense) => canonicalCategory(expense.category) === category)
     return {
@@ -798,13 +797,13 @@ function ExpenseTracker({ expenses, onExpensesChange }: ExpenseTrackerProps) {
   }
   const monthlyTotals = [...filteredExpenses.reduce((totals, expense) => {
     const month = expense.date.slice(0, 7) || 'Unknown date'
-    totals.set(month, (totals.get(month) ?? 0) + expenseTotal(expense))
+    totals.set(month, (totals.get(month) ?? 0) + amountInCents(expense.total))
     return totals
   }, new Map<string, number>())]
     .sort(([a], [b]) => b.localeCompare(a))
   const yearlyTotals = [...filteredExpenses.reduce((totals, expense) => {
     const year = expense.date.slice(0, 4) || 'Unknown date'
-    totals.set(year, (totals.get(year) ?? 0) + expenseTotal(expense))
+    totals.set(year, (totals.get(year) ?? 0) + amountInCents(expense.total))
     return totals
   }, new Map<string, number>())]
     .sort(([a], [b]) => b.localeCompare(a))
@@ -874,7 +873,7 @@ function ExpenseTracker({ expenses, onExpensesChange }: ExpenseTrackerProps) {
           <button type="button" onClick={clearFilters} className="rounded-2xl bg-stone-200 px-4 py-3 text-sm font-semibold text-stone-800 sm:self-end">Clear all filters</button>
         </div>
         <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-          <div className="rounded-2xl bg-amber-50 p-4 ring-1 ring-amber-200"><p className="text-xs font-semibold uppercase tracking-wide text-amber-900">Selected period total</p><p className="mt-1 text-xl font-black text-amber-950">{formatAmount(filteredTotal.toFixed(2))}</p></div>
+          <div className="rounded-2xl bg-amber-50 p-4 ring-1 ring-amber-200"><p className="text-xs font-semibold uppercase tracking-wide text-amber-900">Selected period total</p><p className="mt-1 text-xl font-black text-amber-950">{formatCents(filteredTotal)}</p></div>
           <div className="rounded-2xl bg-stone-50 p-4 ring-1 ring-stone-200"><p className="text-xs font-semibold uppercase tracking-wide text-stone-500">Categories</p><p className="mt-1 text-xl font-black text-stone-900">{categoryGroups.length}</p></div>
           <div className="rounded-2xl bg-stone-50 p-4 ring-1 ring-stone-200"><p className="text-xs font-semibold uppercase tracking-wide text-stone-500">Monthly totals</p><p className="mt-1 text-xl font-black text-stone-900">{monthlyTotals.length}</p></div>
           <div className="rounded-2xl bg-stone-50 p-4 ring-1 ring-stone-200"><p className="text-xs font-semibold uppercase tracking-wide text-stone-500">Yearly totals</p><p className="mt-1 text-xl font-black text-stone-900">{yearlyTotals.length}</p></div>
@@ -890,8 +889,8 @@ function ExpenseTracker({ expenses, onExpensesChange }: ExpenseTrackerProps) {
           })}</div>}
         </div>
         <div className="space-y-4">
-          <div className="rounded-[28px] bg-white p-4 shadow-sm ring-1 ring-stone-200"><p className="mb-3 text-sm font-semibold text-stone-900">Monthly spending</p>{monthlyTotals.length === 0 ? <p className="text-sm text-stone-500">No monthly totals.</p> : <div className="space-y-2">{monthlyTotals.map(([month, total]) => <div key={month} className="flex items-center justify-between rounded-xl bg-stone-50 px-3 py-2"><span className="text-sm text-stone-700">{monthLabel(month)}</span><span className="font-bold text-amber-900">{formatAmount(total.toFixed(2))}</span></div>)}</div>}</div>
-          <div className="rounded-[28px] bg-white p-4 shadow-sm ring-1 ring-stone-200"><p className="mb-3 text-sm font-semibold text-stone-900">Yearly spending</p>{yearlyTotals.length === 0 ? <p className="text-sm text-stone-500">No yearly totals.</p> : <div className="space-y-2">{yearlyTotals.map(([year, total]) => <div key={year} className="flex items-center justify-between rounded-xl bg-stone-50 px-3 py-2"><span className="text-sm text-stone-700">{year}</span><span className="font-bold text-amber-900">{formatAmount(total.toFixed(2))}</span></div>)}</div>}</div>
+          <div className="rounded-[28px] bg-white p-4 shadow-sm ring-1 ring-stone-200"><p className="mb-3 text-sm font-semibold text-stone-900">Monthly spending</p>{monthlyTotals.length === 0 ? <p className="text-sm text-stone-500">No monthly totals.</p> : <div className="space-y-2">{monthlyTotals.map(([month, total]) => <div key={month} className="flex items-center justify-between rounded-xl bg-stone-50 px-3 py-2"><span className="text-sm text-stone-700">{monthLabel(month)}</span><span className="font-bold text-amber-900">{formatCents(total)}</span></div>)}</div>}</div>
+          <div className="rounded-[28px] bg-white p-4 shadow-sm ring-1 ring-stone-200"><p className="mb-3 text-sm font-semibold text-stone-900">Yearly spending</p>{yearlyTotals.length === 0 ? <p className="text-sm text-stone-500">No yearly totals.</p> : <div className="space-y-2">{yearlyTotals.map(([year, total]) => <div key={year} className="flex items-center justify-between rounded-xl bg-stone-50 px-3 py-2"><span className="text-sm text-stone-700">{year}</span><span className="font-bold text-amber-900">{formatCents(total)}</span></div>)}</div>}</div>
         </div>
       </div>
       <div className="mb-4 rounded-2xl bg-amber-50 p-4 ring-1 ring-amber-200">
