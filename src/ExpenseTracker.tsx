@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useRef, useState } from 'react'
 import { CameraIcon, CheckCircleIcon, DocumentArrowUpIcon, DocumentTextIcon, EllipsisHorizontalIcon, PencilSquareIcon, PhotoIcon, ReceiptPercentIcon, TrashIcon, TruckIcon } from '@heroicons/react/24/outline'
 import JSZip from 'jszip'
 import * as XLSX from 'xlsx'
@@ -466,13 +466,15 @@ function ExpenseTracker({ expenses, onExpensesChange }: ExpenseTrackerProps) {
   const [processingMessage, setProcessingMessage] = useState('')
   const [receiptError, setReceiptError] = useState('')
   const [retryFile, setRetryFile] = useState<File | null>(null)
+  const [addExpensesExpanded, setAddExpensesExpanded] = useState(false)
+  const [overviewExpanded, setOverviewExpanded] = useState(false)
+  const [monthlySpendingExpanded, setMonthlySpendingExpanded] = useState(false)
   const [merchantSearch, setMerchantSearch] = useState('')
   const [categoryFilter, setCategoryFilter] = useState('All categories')
   const [startDate, setStartDate] = useState('')
   const [endDate, setEndDate] = useState('')
   const [monthFilter, setMonthFilter] = useState('')
   const [yearFilter, setYearFilter] = useState('')
-  const [expandedCategories, setExpandedCategories] = useState<Set<string>>(() => new Set())
   const [selectedQuarter, setSelectedQuarter] = useState(() => `Q${Math.floor(new Date().getMonth() / 3) + 1}`)
   const [selectedQuarterYear, setSelectedQuarterYear] = useState(() => String(new Date().getFullYear()))
   const [isExporting, setIsExporting] = useState(false)
@@ -484,12 +486,6 @@ function ExpenseTracker({ expenses, onExpensesChange }: ExpenseTrackerProps) {
   const [expenseMenuId, setExpenseMenuId] = useState<string | null>(null)
   const longPressTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const longPressActivated = useRef(false)
-
-  useEffect(() => {
-    const fileInputs = document.querySelectorAll<HTMLInputElement>('input[type="file"]')
-    const documentInput = fileInputs[2]
-    if (documentInput) documentInput.accept = 'application/pdf,.pdf,image/jpeg,image/png,image/heic,image/heif,.heic,.heif'
-  }, [])
 
   const selectReceipt = async (file: File) => {
     if (isScanning) return
@@ -615,16 +611,6 @@ function ExpenseTracker({ expenses, onExpensesChange }: ExpenseTrackerProps) {
     return true
   }))
   const filteredTotal = filteredExpenses.reduce((sum, expense) => sum + amountInCents(expense.total), 0)
-  const categoryGroups = CATEGORIES.map((category) => {
-    const items = filteredExpenses.filter((expense) => canonicalCategory(expense.category) === category)
-    return {
-      category,
-      items,
-      total: items.reduce((sum, expense) => sum + amountInCents(expense.total), 0),
-      gst: items.reduce((sum, expense) => sum + amountInCents(expense.gst), 0),
-      pst: items.reduce((sum, expense) => sum + amountInCents(expense.pst), 0),
-    }
-  }).filter((group) => group.items.length > 0)
   const quarterNumber = Number(selectedQuarter.slice(1))
   const quarterStartMonth = (quarterNumber - 1) * 3 + 1
   const quarterStart = `${selectedQuarterYear}-${String(quarterStartMonth).padStart(2, '0')}-01`
@@ -807,12 +793,6 @@ function ExpenseTracker({ expenses, onExpensesChange }: ExpenseTrackerProps) {
     return totals
   }, new Map<string, number>())]
     .sort(([a], [b]) => b.localeCompare(a))
-  const toggleCategory = (category: string) => setExpandedCategories((current) => {
-    const next = new Set(current)
-    if (next.has(category)) next.delete(category)
-    else next.add(category)
-    return next
-  })
   if (editingExpenseId && editingDraft) return (
     <section className="rounded-[28px] bg-white p-4 shadow-sm ring-1 ring-stone-200 sm:p-6">
       <div className="mb-5 flex items-start justify-between gap-3"><div><p className="text-xs font-semibold uppercase tracking-[0.2em] text-stone-500">Saved expense</p><h2 className="text-2xl font-black text-stone-900">Edit Expense</h2></div><PencilSquareIcon className="h-5 w-5 text-amber-900" /></div>
@@ -855,14 +835,23 @@ function ExpenseTracker({ expenses, onExpensesChange }: ExpenseTrackerProps) {
     <>
       <section className="space-y-4">
       <div className="rounded-[28px] bg-white p-4 shadow-sm ring-1 ring-stone-200 sm:p-6">
-        <div className="mb-5 flex items-start justify-between gap-3"><div><p className="text-xs font-semibold uppercase tracking-[0.2em] text-stone-500">Business records</p><h2 className="text-2xl font-black text-stone-900">Expenses</h2><p className="mt-1 text-sm text-stone-500">Keep each receipt attached to its expense.</p></div><ReceiptPercentIcon className="h-7 w-7 text-amber-900" /></div>
-        <div className="grid gap-3 md:grid-cols-3"><label aria-disabled={isScanning} className={captureButtonClass}><CameraIcon className="h-7 w-7 text-amber-900" /><span className="mt-2 text-sm font-bold">Take a Photo</span><input type="file" accept="image/*" capture="environment" disabled={isScanning} className="sr-only" onChange={(event) => event.target.files?.[0] && selectReceipt(event.target.files[0])} /></label><label aria-disabled={isScanning} className={captureButtonClass}><PhotoIcon className="h-7 w-7 text-amber-900" /><span className="mt-2 text-sm font-bold">Choose Photo</span><input type="file" accept="image/jpeg,image/png,image/heic,image/heif,.heic,.heif" disabled={isScanning} className="sr-only" onChange={(event) => event.target.files?.[0] && selectReceipt(event.target.files[0])} /></label><label aria-disabled={isScanning} className={captureButtonClass}><DocumentArrowUpIcon className="h-7 w-7 text-amber-900" /><span className="mt-2 text-sm font-bold">Upload Document</span><input type="file" accept="image/jpeg,image/png,image/heic,image/heif,.heic,.heif" disabled={isScanning} className="sr-only" onChange={(event) => event.target.files?.[0] && selectReceipt(event.target.files[0])} /></label><button type="button" disabled={isScanning} onClick={startManualEntry} className={`${captureButtonClass} disabled:cursor-not-allowed disabled:opacity-50`}><PencilSquareIcon className="h-7 w-7 text-amber-900" /><span className="mt-2 text-sm font-bold">Enter Manually</span></button></div>
-        {scan && <ScanStatus key={scan.previewUrl ?? scan.fileName} scan={scan} />}
-        {receiptError && <div role="alert" className="mt-4 flex flex-wrap items-center gap-3 text-sm text-red-700"><p>{receiptError}</p>{retryFile && <button type="button" onClick={() => selectReceipt(retryFile)} className="rounded-xl bg-red-100 px-3 py-2 font-semibold text-red-800">Retry</button>}</div>}
+        <button type="button" aria-expanded={addExpensesExpanded} aria-controls="add-expenses-options" onClick={() => setAddExpensesExpanded((expanded) => !expanded)} className="flex w-full items-center justify-between gap-3 text-left">
+          <span><span className="block text-xs font-semibold uppercase tracking-[0.2em] text-stone-500">Business records</span><span className="mt-1 block text-2xl font-black text-stone-900">Add Expenses</span><span className="mt-1 block text-sm text-stone-500">Keep each receipt attached to its expense.</span></span>
+          <span className="flex items-center gap-3"><ReceiptPercentIcon className="h-7 w-7 text-amber-900" /><span aria-hidden="true" className="text-stone-500">{addExpensesExpanded ? '−' : '+'}</span></span>
+        </button>
+        {addExpensesExpanded && <div id="add-expenses-options" className="mt-5">
+          <div className="grid gap-3 md:grid-cols-3"><label aria-disabled={isScanning} className={captureButtonClass}><CameraIcon className="h-7 w-7 text-amber-900" /><span className="mt-2 text-sm font-bold">Take a Photo</span><input type="file" accept="image/*" capture="environment" disabled={isScanning} className="sr-only" onChange={(event) => event.target.files?.[0] && selectReceipt(event.target.files[0])} /></label><label aria-disabled={isScanning} className={captureButtonClass}><PhotoIcon className="h-7 w-7 text-amber-900" /><span className="mt-2 text-sm font-bold">Choose Photo</span><input type="file" accept="image/jpeg,image/png,image/heic,image/heif,.heic,.heif" disabled={isScanning} className="sr-only" onChange={(event) => event.target.files?.[0] && selectReceipt(event.target.files[0])} /></label><label aria-disabled={isScanning} className={captureButtonClass}><DocumentArrowUpIcon className="h-7 w-7 text-amber-900" /><span className="mt-2 text-sm font-bold">Upload Document</span><input type="file" accept="application/pdf,.pdf,image/jpeg,image/png,image/heic,image/heif,.heic,.heif" disabled={isScanning} className="sr-only" onChange={(event) => event.target.files?.[0] && selectReceipt(event.target.files[0])} /></label><button type="button" disabled={isScanning} onClick={startManualEntry} className={`${captureButtonClass} disabled:cursor-not-allowed disabled:opacity-50`}><PencilSquareIcon className="h-7 w-7 text-amber-900" /><span className="mt-2 text-sm font-bold">Enter Manually</span></button></div>
+          {scan && <ScanStatus key={scan.previewUrl ?? scan.fileName} scan={scan} />}
+          {receiptError && <div role="alert" className="mt-4 flex flex-wrap items-center gap-3 text-sm text-red-700"><p>{receiptError}</p>{retryFile && <button type="button" onClick={() => selectReceipt(retryFile)} className="rounded-xl bg-red-100 px-3 py-2 font-semibold text-red-800">Retry</button>}</div>}
+        </div>}
       </div>
 
       <div className="rounded-[28px] bg-white p-4 shadow-sm ring-1 ring-stone-200 sm:p-6">
-        <div className="mb-4 flex items-center justify-between"><p className="text-sm font-semibold text-stone-900">Expense overview</p><span className="rounded-full bg-stone-100 px-3 py-1 text-xs font-bold text-stone-700">{filteredExpenses.length} of {expenses.length}</span></div>
+        <button type="button" aria-expanded={overviewExpanded} aria-controls="expense-overview-details" onClick={() => setOverviewExpanded((expanded) => !expanded)} className="flex w-full items-center justify-between gap-3 text-left">
+          <span className="text-sm font-semibold text-stone-900">Expense Overview</span>
+          <span className="flex flex-wrap items-center justify-end gap-2"><span className="rounded-full bg-stone-100 px-3 py-1 text-xs font-bold text-stone-700">{filteredExpenses.length} of {expenses.length}</span><span className="rounded-xl bg-amber-50 px-3 py-2 text-sm font-bold text-amber-950">Selected Period Total: {formatCents(filteredTotal)}</span><span aria-hidden="true" className="text-stone-500">{overviewExpanded ? '−' : '+'}</span></span>
+        </button>
+        {overviewExpanded && <div id="expense-overview-details" className="mt-4">
         <div className="mb-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
           <label className="rounded-2xl bg-stone-50 p-3 ring-1 ring-stone-200"><span className="mb-2 block text-sm font-semibold">Search merchant</span><input type="search" value={merchantSearch} onChange={(event) => setMerchantSearch(event.target.value)} placeholder="e.g. PBX Truck Service" className="w-full rounded-xl border border-stone-300 bg-white px-3 py-2 text-sm outline-none" /></label>
           <label className="rounded-2xl bg-stone-50 p-3 ring-1 ring-stone-200"><span className="mb-2 block text-sm font-semibold">Category</span><select value={categoryFilter} onChange={(event) => setCategoryFilter(event.target.value)} className="w-full rounded-xl border border-stone-300 bg-white px-3 py-2 text-sm outline-none"><option>All categories</option>{CATEGORIES.map((category) => <option key={category}>{category}</option>)}</select></label>
@@ -874,22 +863,19 @@ function ExpenseTracker({ expenses, onExpensesChange }: ExpenseTrackerProps) {
         </div>
         <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
           <div className="rounded-2xl bg-amber-50 p-4 ring-1 ring-amber-200"><p className="text-xs font-semibold uppercase tracking-wide text-amber-900">Selected period total</p><p className="mt-1 text-xl font-black text-amber-950">{formatCents(filteredTotal)}</p></div>
-          <div className="rounded-2xl bg-stone-50 p-4 ring-1 ring-stone-200"><p className="text-xs font-semibold uppercase tracking-wide text-stone-500">Categories</p><p className="mt-1 text-xl font-black text-stone-900">{categoryGroups.length}</p></div>
-          <div className="rounded-2xl bg-stone-50 p-4 ring-1 ring-stone-200"><p className="text-xs font-semibold uppercase tracking-wide text-stone-500">Monthly totals</p><p className="mt-1 text-xl font-black text-stone-900">{monthlyTotals.length}</p></div>
-          <div className="rounded-2xl bg-stone-50 p-4 ring-1 ring-stone-200"><p className="text-xs font-semibold uppercase tracking-wide text-stone-500">Yearly totals</p><p className="mt-1 text-xl font-black text-stone-900">{yearlyTotals.length}</p></div>
         </div>
+        </div>}
       </div>
 
-      <div className="grid gap-4 lg:grid-cols-[minmax(0,2fr)_minmax(260px,1fr)]">
-        <div className="rounded-[28px] bg-white p-4 shadow-sm ring-1 ring-stone-200 sm:p-6">
-          <div className="mb-4 flex items-center justify-between"><p className="text-sm font-semibold text-stone-900">Expenses by category</p><span className="text-xs text-stone-500">Newest first</span></div>
-          {categoryGroups.length === 0 ? <p className="rounded-2xl bg-stone-50 p-5 text-sm text-stone-500">No expenses match the selected filters.</p> : <div className="space-y-3">{categoryGroups.map(({ category, items, total, gst, pst }) => {
-            const isExpanded = expandedCategories.has(category)
-            return <div key={category} className="overflow-hidden rounded-2xl ring-1 ring-stone-200"><button type="button" onClick={() => toggleCategory(category)} aria-expanded={isExpanded} className="flex w-full items-center justify-between gap-3 bg-stone-50 p-4 text-left"><span><span className="block font-semibold text-stone-900">{category}</span><span className="mt-1 block text-xs text-stone-500">{items.length} expense{items.length === 1 ? '' : 's'}</span><span className="mt-1 block text-xs text-stone-600">GST: {formatCents(gst)} <span className="mx-1">|</span> PST: {formatCents(pst)}</span></span><span className="flex items-center gap-3"><span className="font-bold text-amber-900">{formatCents(total)}</span><span className="text-stone-500">{isExpanded ? '−' : '+'}</span></span></button>{isExpanded && <div className="grid gap-2 p-3">{items.map((expense) => <div key={expense.id} className="relative flex rounded-xl bg-white ring-1 ring-stone-200"><button type="button" onTouchStart={() => { longPressActivated.current = false; if (longPressTimer.current) clearTimeout(longPressTimer.current); longPressTimer.current = setTimeout(() => { longPressActivated.current = true; setExpenseMenuId(expense.id) }, 650) }} onTouchEnd={() => { if (longPressTimer.current) clearTimeout(longPressTimer.current) }} onTouchCancel={() => { if (longPressTimer.current) clearTimeout(longPressTimer.current) }} onContextMenu={(event) => { event.preventDefault(); setExpenseMenuId(expense.id) }} onClick={() => { if (longPressActivated.current) { longPressActivated.current = false; return } startEdit(expense) }} className="grid min-w-0 flex-1 gap-1 p-4 text-left transition hover:bg-amber-50 sm:grid-cols-[1fr,1fr,auto] sm:items-center"><span className="font-semibold text-stone-900">{dateLabel(expense.date)}</span><span className="text-sm text-stone-700">{expense.merchant || 'Unnamed merchant'}</span><span className="font-bold text-amber-900">{formatAmount(expense.total)}</span></button><button type="button" aria-label={`Expense options for ${expense.merchant || 'Unnamed merchant'}`} onClick={() => setExpenseMenuId((current) => current === expense.id ? null : expense.id)} className="flex w-12 shrink-0 items-center justify-center rounded-r-xl text-stone-600 hover:bg-stone-100"><EllipsisHorizontalIcon className="h-6 w-6" /></button>{expenseMenuId === expense.id && <div className="absolute right-3 top-12 z-20 w-36 rounded-xl bg-white p-1 shadow-lg ring-1 ring-stone-200"><button type="button" onClick={() => startEdit(expense)} className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-sm font-semibold text-stone-800 hover:bg-stone-100"><PencilSquareIcon className="h-4 w-4" />Edit</button><button type="button" onClick={() => { setExpenseMenuId(null); setDeleteExpenseId(expense.id) }} className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-sm font-semibold text-red-700 hover:bg-red-50"><TrashIcon className="h-4 w-4" />Delete</button></div>}</div>)}</div>}</div>
-          })}</div>}
-        </div>
+      <div className="grid gap-4">
         <div className="space-y-4">
-          <div className="rounded-[28px] bg-white p-4 shadow-sm ring-1 ring-stone-200"><p className="mb-3 text-sm font-semibold text-stone-900">Monthly spending</p>{monthlyTotals.length === 0 ? <p className="text-sm text-stone-500">No monthly totals.</p> : <div className="space-y-2">{monthlyTotals.map(([month, total]) => <div key={month} className="flex items-center justify-between rounded-xl bg-stone-50 px-3 py-2"><span className="text-sm text-stone-700">{monthLabel(month)}</span><span className="font-bold text-amber-900">{formatCents(total)}</span></div>)}</div>}</div>
+          <div className="rounded-[28px] bg-white p-4 shadow-sm ring-1 ring-stone-200">
+            <button type="button" aria-expanded={monthlySpendingExpanded} aria-controls="monthly-spending-totals" onClick={() => setMonthlySpendingExpanded((expanded) => !expanded)} className="flex w-full items-center justify-between gap-3 text-left">
+              <span className="text-sm font-semibold text-stone-900">Monthly spending</span>
+              <span aria-hidden="true" className="text-stone-500">{monthlySpendingExpanded ? '−' : '+'}</span>
+            </button>
+            {monthlySpendingExpanded && <div id="monthly-spending-totals" className="mt-3">{monthlyTotals.length === 0 ? <p className="text-sm text-stone-500">No monthly totals.</p> : <div className="space-y-2">{monthlyTotals.map(([month, total]) => <div key={month} className="flex items-center justify-between rounded-xl bg-stone-50 px-3 py-2"><span className="text-sm text-stone-700">{monthLabel(month)}</span><span className="font-bold text-amber-900">{formatCents(total)}</span></div>)}</div>}</div>}
+          </div>
           <div className="rounded-[28px] bg-white p-4 shadow-sm ring-1 ring-stone-200"><p className="mb-3 text-sm font-semibold text-stone-900">Yearly spending</p>{yearlyTotals.length === 0 ? <p className="text-sm text-stone-500">No yearly totals.</p> : <div className="space-y-2">{yearlyTotals.map(([year, total]) => <div key={year} className="flex items-center justify-between rounded-xl bg-stone-50 px-3 py-2"><span className="text-sm text-stone-700">{year}</span><span className="font-bold text-amber-900">{formatCents(total)}</span></div>)}</div>}</div>
         </div>
       </div>
