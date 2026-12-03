@@ -8,8 +8,8 @@ import {
   createReceiptThumbnailDataUrl,
   createReceiptThumbnailDataUrlFromBlob,
   loadFullSizeReceipt,
-  loadReceiptThumbnail,
 } from './receiptThumbnailCache'
+import { getReceiptPath } from './receiptMediaPaths'
 
 export type ExpenseRecord = {
   id: string
@@ -338,35 +338,47 @@ const attachmentFromDataUrl = (dataUrl: string, fallbackType: string) => {
 }
 function ImageReceiptPreview({ expense }: { expense: ExpenseRecord }) {
   const [error, setError] = useState('')
-  const [unavailableThumbnailSource, setUnavailableThumbnailSource] = useState<string | null>(null)
-  const [thumbnail, setThumbnail] = useState<{ source: string; url: string } | null>(null)
-  const thumbnailSource = expense.receiptPath || expense.thumbnailData || expense.attachmentData
-  const thumbnailUrl = thumbnail?.source === thumbnailSource ? thumbnail.url : null
-  const thumbnailUnavailable = unavailableThumbnailSource === thumbnailSource
+  const [preview, setPreview] = useState<{ source: string; url: string; blob: Blob } | null>(null)
+  const [unavailablePreviewSource, setUnavailablePreviewSource] = useState<string | null>(null)
+  const receiptPath = expense.receiptPath
+    || (expense.attachmentAvailable || expense.attachmentName || expense.attachmentType
+      ? getReceiptPath(expense.id)
+      : null)
+  const previewSource = expense.attachmentData || receiptPath
+  const previewUrl = expense.attachmentData
+    || (preview?.source === previewSource ? preview.url : null)
   useEffect(() => {
     let active = true
-    void loadReceiptThumbnail({
-      expenseId: expense.id,
-      receiptPath: expense.receiptPath,
-      attachmentData: expense.attachmentData,
-      thumbnailData: expense.thumbnailData,
-      attachmentType: expense.attachmentType,
-    })
-      .then((url) => {
-        if (active) {
-          setThumbnail({ source: thumbnailSource, url })
-          setUnavailableThumbnailSource(null)
-        }
+    let objectUrl: string | null = null
+    if (!expense.attachmentData && receiptPath) {
+      void loadFullSizeReceipt({
+        attachmentData: expense.attachmentData,
+        attachmentType: expense.attachmentType,
+        receiptPath,
       })
-      .catch((reason: unknown) => {
-        console.error('Could not load a receipt thumbnail:', reason)
-        if (active) {
-          setUnavailableThumbnailSource(thumbnailSource)
-          setError(errorMessage(reason, 'Receipt thumbnail is not available yet.'))
-        }
-      })
-    return () => { active = false }
-  }, [expense.id, expense.receiptPath, expense.attachmentData, expense.thumbnailData, expense.attachmentType, thumbnailSource])
+        .then((blob) => {
+          const url = URL.createObjectURL(blob)
+          if (!active) {
+            URL.revokeObjectURL(url)
+            return
+          }
+          objectUrl = url
+          setPreview({ source: receiptPath, url, blob })
+          setUnavailablePreviewSource(null)
+        })
+        .catch((reason: unknown) => {
+          console.error('Could not load original receipt preview:', reason)
+          if (active) {
+            setUnavailablePreviewSource(previewSource)
+            setError(errorMessage(reason, 'Could not load the original receipt.'))
+          }
+        })
+    }
+    return () => {
+      active = false
+      if (objectUrl) URL.revokeObjectURL(objectUrl)
+    }
+  }, [expense.attachmentData, expense.attachmentType, previewSource, receiptPath])
 
   const openOriginal = (event: MouseEvent<HTMLAnchorElement>) => {
     event.preventDefault()
@@ -377,7 +389,18 @@ function ImageReceiptPreview({ expense }: { expense: ExpenseRecord }) {
       return
     }
     newWindow.opener = null
-    void loadFullSizeReceipt(expense).then((blob) => {
+    const openBlob = Promise.resolve().then(() => {
+      if (expense.attachmentData) {
+        return attachmentFromDataUrl(expense.attachmentData, expense.attachmentType).blob
+      }
+      if (preview?.source === receiptPath) return preview.blob
+      return loadFullSizeReceipt({
+        attachmentData: expense.attachmentData,
+        attachmentType: expense.attachmentType,
+        receiptPath,
+      })
+    })
+    void openBlob.then((blob) => {
       const url = URL.createObjectURL(blob)
       newWindow.location.href = url
       window.setTimeout(() => URL.revokeObjectURL(url), 60_000)
@@ -395,16 +418,16 @@ function ImageReceiptPreview({ expense }: { expense: ExpenseRecord }) {
         aria-label={`Open full-size receipt for ${expense.merchant || 'unnamed merchant'}`}
         onClick={openOriginal}
       >
-        {thumbnailUrl
+        {previewUrl
           ? <img
-              src={thumbnailUrl}
+              src={previewUrl}
               alt={`Receipt for ${expense.merchant || 'unnamed merchant'}`}
               loading="lazy"
               decoding="async"
               className="max-h-32 max-w-full rounded-xl object-contain ring-1 ring-stone-200"
             />
           : <span className="flex h-32 w-48 max-w-full items-center justify-center rounded-xl bg-stone-100 px-3 text-center text-xs text-stone-500 ring-1 ring-stone-200">
-              {thumbnailUnavailable ? 'Thumbnail unavailable' : 'Receipt thumbnail loading…'}
+              {unavailablePreviewSource === previewSource ? 'Receipt preview unavailable' : 'Loading receipt…'}
             </span>}
         <span className="mt-1 block text-xs font-semibold text-amber-900">Open full-size receipt</span>
       </a>
@@ -414,6 +437,10 @@ function ImageReceiptPreview({ expense }: { expense: ExpenseRecord }) {
 }
 function FullSizeReceiptLink({ expense }: { expense: ExpenseRecord }) {
   const [error, setError] = useState('')
+  const receiptPath = expense.receiptPath
+    || (expense.attachmentAvailable || expense.attachmentName || expense.attachmentType
+      ? getReceiptPath(expense.id)
+      : null)
   const openOriginal = (event: MouseEvent<HTMLAnchorElement>) => {
     event.preventDefault()
     setError('')
@@ -423,7 +450,11 @@ function FullSizeReceiptLink({ expense }: { expense: ExpenseRecord }) {
       return
     }
     newWindow.opener = null
-    void loadFullSizeReceipt(expense).then((blob) => {
+    void loadFullSizeReceipt({
+      attachmentData: expense.attachmentData,
+      attachmentType: expense.attachmentType,
+      receiptPath,
+    }).then((blob) => {
       const url = URL.createObjectURL(blob)
       newWindow.location.href = url
       window.setTimeout(() => URL.revokeObjectURL(url), 60_000)
@@ -1039,7 +1070,11 @@ function ExpenseTracker({ expenses, onExpensesChange }: ExpenseTrackerProps) {
                   </div>
                   {expandedExpenseIds.has(expense.id) && (
                     <div id={`expense-receipt-${expense.id}`} className="mt-3">
-                      {expense.receiptPath || expense.attachmentAvailable || expense.attachmentData
+                      {expense.receiptPath
+                        || expense.attachmentAvailable
+                        || expense.attachmentData
+                        || expense.attachmentName
+                        || expense.attachmentType
                         ? <>
                       {expense.attachmentType?.startsWith('image/')
                         ? <ImageReceiptPreview expense={expense} />
