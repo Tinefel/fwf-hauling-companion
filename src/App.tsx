@@ -15,6 +15,7 @@ import {
 import { importLibrary, setOptions } from '@googlemaps/js-api-loader'
 import ExpenseTracker, { type ExpenseRecord } from './ExpenseTracker'
 import { initializeLocalExpenses, saveLocalExpenses, synchronizeExpenses } from './expenseSync'
+import { sameExpenseRecord } from './expenseLocalSave'
 import { supabase } from './supabase'
 type RouteSummary = {
   loadedDistanceKm: number
@@ -494,7 +495,7 @@ function App() {
     const mergedExpenses = nextExpenses.map((expense) => {
       const local = localById.get(expense.id)
       const confirmed = confirmedById.get(expense.id)
-      return local && confirmed && JSON.stringify(expense) === JSON.stringify(confirmed)
+      return local && confirmed && sameExpenseRecord(expense, confirmed)
         ? local
         : expense
     })

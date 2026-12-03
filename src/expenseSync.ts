@@ -3,7 +3,12 @@ import type { ExpenseRecord } from './ExpenseTracker'
 import {
   uploadReceiptThumbnailObject,
 } from './receiptThumbnailCache'
-import { getReceiptPath, getReplacementReceiptPath, getThumbnailPath } from './receiptMediaPaths'
+import { getReceiptPath, getThumbnailPath } from './receiptMediaPaths'
+import {
+  getChangedExpenseRecords,
+  queueExpenseChanges,
+  type LocalExpenseRecord,
+} from './expenseLocalSave'
 
 const DATABASE_NAME = 'fwf-hauling-expenses'
 const DATABASE_VERSION = 1
@@ -11,16 +16,7 @@ const RECORDS_STORE = 'records'
 const OUTBOX_STORE = 'outbox'
 const EXPENSES_TABLE = 'fwf_expenses'
 const REMOTE_PAGE_SIZE = 1000
-type LocalRecord = {
-  id: string
-  expense: ExpenseRecord
-  updatedAt: string
-  deleted: boolean
-  receiptPath: string | null
-  thumbnailPath: string | null
-  receiptUploadPending: boolean
-  thumbnailUploadPending: boolean
-}
+type LocalRecord = LocalExpenseRecord
 
 type RemoteRecord = {
   id: string
@@ -53,11 +49,6 @@ export type ExpenseSyncDiagnostic = {
   remoteOnly: { fingerprint: string; pending: boolean }[] | null
   sameIdMismatch: { fingerprint: string; pending: boolean }[] | null
   errors: string[]
-}
-
-const nextTimestamp = (previous?: string) => {
-  const previousTimestamp = previous ? Date.parse(previous) : 0
-  return new Date(Math.max(Date.now(), Number.isFinite(previousTimestamp) ? previousTimestamp + 1 : 0)).toISOString()
 }
 
 const diagnosticAmountInCents = (value: string) => {
@@ -332,65 +323,17 @@ export const saveLocalExpenses = async (
   previousExpenses: ExpenseRecord[],
   deletedExpenseIds: string[] = [],
 ) => {
-  await updateLocalStores((records, outbox) => {
-    const request = records.getAll()
-    request.onsuccess = () => {
-      const current = new Map((request.result as LocalRecord[]).map((record) => [record.id, record]))
+  const changedExpenses = getChangedExpenseRecords(nextExpenses, previousExpenses)
+  const deletedIds = new Set(deletedExpenseIds)
+  const deletedExpenses = previousExpenses.filter((expense) => deletedIds.has(expense.id))
+  if (changedExpenses.length === 0 && deletedExpenses.length === 0) return
 
-      nextExpenses.forEach((expense) => {
-        const saved = current.get(expense.id)
-        const receiptChanged = Boolean(expense.attachmentData)
-          && expense.attachmentData !== saved?.expense.attachmentData
-        let receiptPath = saved?.receiptPath ?? expense.receiptPath ?? null
-        if (receiptChanged) {
-          receiptPath = saved?.receiptPath
-            ? getReplacementReceiptPath(expense.id)
-            : getReceiptPath(expense.id)
-        } else if (!receiptPath && expense.attachmentData) {
-          receiptPath = getReceiptPath(expense.id)
-        }
-        const thumbnailPath = receiptPath ? getThumbnailPath(receiptPath) : null
-        const localExpense: ExpenseRecord = {
-          ...expense,
-          receiptPath,
-          attachmentAvailable: Boolean(receiptPath || expense.attachmentData),
-        }
-        if (saved && !saved.deleted && JSON.stringify(saved.expense) === JSON.stringify(localExpense)) return
-        const updatedAt = nextTimestamp(saved?.updatedAt)
-        const localRecord: LocalRecord = {
-          id: expense.id,
-          expense: localExpense,
-          updatedAt,
-          deleted: false,
-          receiptPath,
-          thumbnailPath,
-          receiptUploadPending: receiptChanged || Boolean(saved?.receiptUploadPending),
-          thumbnailUploadPending: (receiptChanged || Boolean(saved?.thumbnailUploadPending))
-            && Boolean(expense.thumbnailData && expense.attachmentType.startsWith('image/')),
-        }
-        records.put(localRecord)
-        outbox.put(localRecord)
-      })
-
-      const deletedIds = new Set(deletedExpenseIds)
-      previousExpenses.forEach((expense) => {
-        if (!deletedIds.has(expense.id)) return
-        const saved = current.get(expense.id)
-        const localRecord: LocalRecord = {
-          id: expense.id,
-          expense: saved?.expense ?? expense,
-          updatedAt: nextTimestamp(saved?.updatedAt),
-          deleted: true,
-          receiptPath: saved?.receiptPath ?? null,
-          thumbnailPath: saved?.thumbnailPath ?? null,
-          receiptUploadPending: false,
-          thumbnailUploadPending: false,
-        }
-        records.put(localRecord)
-        outbox.put(localRecord)
-      })
-    }
-  })
+  await updateLocalStores((records, outbox) => queueExpenseChanges(
+    records,
+    outbox,
+    changedExpenses,
+    deletedExpenses,
+  ))
 }
 
 const dataUrlToBlob = (dataUrl: string) => {
