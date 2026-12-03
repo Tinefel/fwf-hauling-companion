@@ -1041,7 +1041,7 @@ function ExpenseTracker({ expenses, onExpensesChange }: ExpenseTrackerProps) {
       <div className={`rounded-[28px] bg-white p-4 shadow-sm ring-1 ring-stone-200 sm:p-6 ${overviewExpanded ? '' : 'flex h-16 items-center py-3 sm:h-20 sm:py-4'}`}>
         <button type="button" aria-expanded={overviewExpanded} aria-controls="expense-overview-details" onClick={() => setOverviewExpanded((expanded) => !expanded)} className="relative flex w-full items-center justify-between gap-3 text-left">
           <span className="text-base font-semibold text-stone-900">Expense Overview</span>
-          <span className="flex flex-wrap items-center justify-end gap-2"><span className="rounded-full bg-stone-100 px-3 py-1 text-xs font-bold text-stone-700">{filteredExpenses.length} of {expenses.length}</span><span aria-hidden="true" className="text-stone-500">{overviewExpanded ? '−' : '+'}</span></span>
+          <span className="flex flex-wrap items-center justify-end gap-2"><span className="rounded-full bg-stone-100 px-3 py-1 text-xs font-bold text-stone-700">{filteredExpenses.length} of {expenses.length}</span><span className="rounded-xl bg-amber-50 px-3 py-2 text-sm font-bold text-amber-950">Selected Period Total: {formatCents(filteredTotal)}</span><span aria-hidden="true" className="text-stone-500">{overviewExpanded ? '−' : '+'}</span></span>
         </button>
         {overviewExpanded && <div id="expense-overview-details" className="mt-4">
         <div className="mb-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
@@ -1051,6 +1051,9 @@ function ExpenseTracker({ expenses, onExpensesChange }: ExpenseTrackerProps) {
           <label className="rounded-2xl bg-stone-50 p-3 ring-1 ring-stone-200"><span className="mb-2 block text-sm font-semibold">Month</span><input type="month" value={monthFilter} onChange={(event) => setMonthFilter(event.target.value)} className="w-full rounded-xl border border-stone-300 bg-white px-3 py-2 text-sm outline-none" /></label>
           <label className="rounded-2xl bg-stone-50 p-3 ring-1 ring-stone-200"><span className="mb-2 block text-sm font-semibold">Year</span><select value={yearFilter} onChange={(event) => setYearFilter(event.target.value)} className="w-full rounded-xl border border-stone-300 bg-white px-3 py-2 text-sm outline-none"><option value="">All years</option>{years.map((year) => <option key={year}>{year}</option>)}</select></label>
           <button type="button" onClick={clearFilters} className="rounded-2xl bg-stone-200 px-4 py-3 text-sm font-semibold text-stone-800 sm:self-end">Clear all filters</button>
+        </div>
+        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          <div className="rounded-2xl bg-amber-50 p-4 ring-1 ring-amber-200"><p className="text-xs font-semibold uppercase tracking-wide text-amber-900">Selected period total</p><p className="mt-1 text-xl font-black text-amber-950">{formatCents(filteredTotal)}</p></div>
         </div>
         <div className="mt-5">
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
