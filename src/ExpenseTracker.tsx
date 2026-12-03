@@ -1,8 +1,9 @@
-import { useState, type MouseEvent } from 'react'
+import { useRef, useState, type MouseEvent } from 'react'
 import { CameraIcon, CheckCircleIcon, DocumentArrowUpIcon, DocumentTextIcon, PencilSquareIcon, PhotoIcon, ReceiptPercentIcon, TruckIcon } from '@heroicons/react/24/outline'
 import JSZip from 'jszip'
 import * as XLSX from 'xlsx'
 import type { ExtractedReceipt, ReceiptApiResponse, ReceiptTimings } from './receiptTypes'
+import { amountInCents, calculateMissingSubtotal, isValidRequiredAmount } from './expenseAmounts'
 
 export type ExpenseRecord = {
   id: string
@@ -76,33 +77,35 @@ const readDataUrl = (file: File) => new Promise<string>((resolve, reject) => {
   reader.readAsDataURL(file)
 })
 // Photos are resized to 1600px on the longest side and re-encoded as JPEG 0.8 before upload
-// (full-size phone photos exceed Claude's 5 MB image limit and Vercel's 4.5 MB request limit).
-// PDFs and anything the browser can't decode (e.g. HEIC outside Safari) pass through unchanged.
+// and stored as the expense attachment, so full-resolution camera files aren't retained in memory.
 const compressReceiptImage = async (file: File): Promise<File> => {
   if (!file.type.startsWith('image/')) return file
+  let bitmap: ImageBitmap
   try {
-    const bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' })
+    bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' })
+  } catch (error) {
+    throw new Error('Could not process this receipt image on this device. Choose a JPEG or PNG image, or upload a PDF.', { cause: error })
+  }
+  const canvas = document.createElement('canvas')
+  try {
     const scale = Math.min(1, MAX_IMAGE_EDGE_PX / Math.max(bitmap.width, bitmap.height))
-    const canvas = document.createElement('canvas')
     canvas.width = Math.round(bitmap.width * scale)
     canvas.height = Math.round(bitmap.height * scale)
     const context = canvas.getContext('2d')
-    if (!context) { bitmap.close(); return file }
+    if (!context) throw new Error('Could not prepare the receipt image on this device.')
     context.fillStyle = '#ffffff'
     context.fillRect(0, 0, canvas.width, canvas.height)
     context.drawImage(bitmap, 0, 0, canvas.width, canvas.height)
-    bitmap.close()
     const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/jpeg', JPEG_QUALITY))
-    return blob ? new File([blob], `${file.name.replace(/\.[^.]+$/, '')}.jpg`, { type: 'image/jpeg' }) : file
-  } catch {
-    return file
+    if (!blob) throw new Error('Could not create a smaller receipt image on this device.')
+    return new File([blob], `${file.name.replace(/\.[^.]+$/, '')}.jpg`, { type: 'image/jpeg' })
+  } catch (error) {
+    throw new Error('Could not prepare this receipt image. Choose a JPEG or PNG image, or upload a PDF.', { cause: error })
+  } finally {
+    bitmap.close()
+    canvas.width = 0
+    canvas.height = 0
   }
-}
-const toUploadPayload = async (file: File) => {
-  const bytes = new Uint8Array(await file.arrayBuffer())
-  let binary = ''
-  for (const byte of bytes) binary += String.fromCharCode(byte)
-  return { mimeType: file.type || 'application/octet-stream', data: btoa(binary) }
 }
 type ScanStage = 'compressing' | 'uploading' | 'reading' | 'done'
 type ScanProgress = { stage: ScanStage; uploadFraction: number }
@@ -156,7 +159,11 @@ const formatTimingLine = (original: File, uploaded: File | null, outcome: string
 const fallbackErrorFor = (status: number) => status === 413
   ? 'This file is too large to upload (the limit is about 4.5 MB). Try a smaller photo or PDF.'
   : `Receipt scanning failed (HTTP ${status}). Please try again.`
-const scanReceipt = async (file: File, onProgress: (progress: ScanProgress) => void): Promise<ExtractedReceipt> => {
+const scanReceipt = async (
+  file: File,
+  onProgress: (progress: ScanProgress) => void,
+  onPreparedFile: (file: File) => void,
+): Promise<{ receipt: ExtractedReceipt; attachmentData: string; attachmentName: string; attachmentType: string }> => {
   let outcome = 'failed'
   let uploaded: File | null = null
   const client: ClientTimings = { compressMs: null, encodeMs: null, roundTripMs: null }
@@ -167,8 +174,13 @@ const scanReceipt = async (file: File, onProgress: (progress: ScanProgress) => v
     const compressStartedAt = performance.now()
     uploaded = await withTimeout(compressReceiptImage(file), CLIENT_TIMEOUT_MS, 'Preparing the receipt image timed out.')
     client.compressMs = performance.now() - compressStartedAt
+    onPreparedFile(uploaded)
     const encodeStartedAt = performance.now()
-    const payload = await withTimeout(toUploadPayload(uploaded), CLIENT_TIMEOUT_MS, 'Preparing the receipt image timed out.')
+    const attachmentData = await withTimeout(readDataUrl(uploaded), CLIENT_TIMEOUT_MS, 'Preparing the receipt image timed out.')
+    const separator = attachmentData.indexOf(',')
+    if (separator < 0) throw new Error('Could not prepare the receipt for upload.')
+    const mimeType = uploaded.type || 'application/octet-stream'
+    const payload = { mimeType, data: attachmentData.slice(separator + 1) }
     client.encodeMs = performance.now() - encodeStartedAt
     const timeoutMessage = `Receipt scan timed out after ${CLIENT_TIMEOUT_MS / 1000} seconds with no response from the server. Check your connection and try again.`
     onProgress({ stage: 'uploading', uploadFraction: 0 })
@@ -184,7 +196,12 @@ const scanReceipt = async (file: File, onProgress: (progress: ScanProgress) => v
     const isOk = response.status >= 200 && response.status < 300
     if (!isOk || !body || 'error' in body) throw new Error(body && 'error' in body ? body.error : fallbackErrorFor(response.status))
     outcome = 'ok'
-    return body
+    return {
+      receipt: body,
+      attachmentData,
+      attachmentName: uploaded.name,
+      attachmentType: mimeType,
+    }
   } finally {
     if (client.roundTripMs == null && requestStartedAt != null) client.roundTripMs = performance.now() - requestStartedAt
     console.log(formatTimingLine(file, uploaded, outcome, client, serverTimings))
@@ -258,26 +275,6 @@ const receiptToDraft = (receipt: ExtractedReceipt): Partial<ExpenseDraft> => ({
   invoiceNumber: receipt.receiptNumber ?? '', paymentMethod: receipt.paymentMethod ?? '',
 })
 const formatAmount = (value: string) => value && Number.isFinite(Number(value)) ? new Intl.NumberFormat('en-CA', { style: 'currency', currency: 'CAD' }).format(Number(value)) : '—'
-const amountInCents = (value: string) => {
-  const normalized = value.trim()
-  if (!normalized || !Number.isFinite(Number(normalized))) return 0
-  const match = /^([+-]?)(\d*)(?:\.(\d*))?(?:e([+-]?\d+))?$/i.exec(normalized)
-  if (!match) return 0
-  const [, sign, integerPart, fractionPart = '', exponentPart = '0'] = match
-  const digits = `${integerPart || '0'}${fractionPart}`.replace(/^0+(?=\d)/, '')
-  const centsScale = 2 - fractionPart.length + Number(exponentPart)
-  let cents: bigint
-  if (centsScale >= 0) {
-    cents = BigInt(digits) * (10n ** BigInt(centsScale))
-  } else {
-    const divisor = 10n ** BigInt(-centsScale)
-    const amount = BigInt(digits)
-    cents = amount / divisor
-    if ((amount % divisor) * 2n >= divisor) cents += 1n
-  }
-  const result = Number(cents) * (sign === '-' ? -1 : 1)
-  return Number.isSafeInteger(result) ? result : 0
-}
 const formatCents = (value: number) => formatAmount((value / 100).toFixed(2))
 const exportAmount = (value: string) => value.trim() && Number.isFinite(Number(value)) ? amountInCents(value) / 100 : ''
 const formatCurrencyColumns = (sheet: XLSX.WorkSheet, columns: number[], rows: number) => {
@@ -294,12 +291,6 @@ const isValidExpenseDate = (value: string) => {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false
   const date = new Date(`${value}T00:00:00Z`)
   return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === value
-}
-const isValidRequiredAmount = (value: string) => {
-  const normalized = value.trim()
-  if (!/^(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(normalized)) return false
-  const amount = Number(normalized)
-  return Number.isFinite(amount) && Number.isSafeInteger(Math.round(amount * 100))
 }
 const triggerDownload = (blob: Blob, filename: string) => {
   const url = URL.createObjectURL(blob)
@@ -507,6 +498,9 @@ function ExpenseTracker({ expenses, onExpensesChange }: ExpenseTrackerProps) {
   const [selectedExpense, setSelectedExpense] = useState<ExpenseRecord | null>(null)
   const [scan, setScan] = useState<ScanState | null>(null)
   const isScanning = scan !== null
+  const scanInProgressRef = useRef(false)
+  const savingExpenseRef = useRef(false)
+  const [isSavingExpense, setIsSavingExpense] = useState(false)
   const [processingMessage, setProcessingMessage] = useState('')
   const [receiptError, setReceiptError] = useState('')
   const [retryFile, setRetryFile] = useState<File | null>(null)
@@ -530,25 +524,31 @@ function ExpenseTracker({ expenses, onExpensesChange }: ExpenseTrackerProps) {
   const [deleteExpenseId, setDeleteExpenseId] = useState<string | null>(null)
 
   const selectReceipt = async (file: File) => {
-    if (isScanning) return
+    if (scanInProgressRef.current) return
+    scanInProgressRef.current = true
     const isPdf = file.type === 'application/pdf'
-    const previewUrl = file.type.startsWith('image/') ? URL.createObjectURL(file) : null
+    let previewUrl: string | null = null
     setScan({ fileName: file.name, isPdf, previewUrl, stage: 'compressing', uploadFraction: 0 })
     setReceiptError(''); setRetryFile(file); setDraft(null); setProcessingMessage('')
     try {
       const onProgress = (progress: ScanProgress) => setScan((current) => current ? { ...current, ...progress } : current)
-      const [receipt, attachmentData] = await Promise.all([scanReceipt(file, onProgress), withTimeout(readDataUrl(file), CLIENT_TIMEOUT_MS, 'Attaching receipt timed out')])
+      const result = await scanReceipt(file, onProgress, (preparedFile) => {
+        if (!preparedFile.type.startsWith('image/')) return
+        previewUrl = URL.createObjectURL(preparedFile)
+        setScan((current) => current ? { ...current, previewUrl } : current)
+      })
       setScan((current) => current ? { ...current, stage: 'done', uploadFraction: 1 } : current)
       const donePauseMs = window.matchMedia('(prefers-reduced-motion: reduce)').matches ? DONE_REDUCED_MOTION_MS : DONE_ANIMATION_MS
       await new Promise<void>((resolve) => { setTimeout(resolve, donePauseMs) })
-      setDraft({ ...emptyDraft, ...receiptToDraft(receipt), attachmentName: file.name, attachmentType: file.type || 'application/octet-stream', attachmentData })
+      setDraft({ ...emptyDraft, ...receiptToDraft(result.receipt), attachmentName: result.attachmentName, attachmentType: result.attachmentType, attachmentData: result.attachmentData })
       setProcessingMessage('Receipt information found. Review the fields before saving.')
     } catch (error) {
-      setReceiptError(error instanceof Error ? error.message : 'Receipt scanning failed. Please try again.')
+      setReceiptError(errorMessage(error, 'Receipt scanning failed. Please try again.'))
       setProcessingMessage('Receipt scanning failed.')
     } finally {
       setScan(null)
       if (previewUrl) URL.revokeObjectURL(previewUrl)
+      scanInProgressRef.current = false
     }
   }
   const captureButtonClass = `flex flex-col items-center justify-center rounded-2xl bg-stone-50 p-5 text-center ring-1 ring-stone-200 transition ${isScanning ? 'cursor-not-allowed opacity-50' : 'cursor-pointer hover:bg-amber-50'}`
@@ -560,21 +560,31 @@ function ExpenseTracker({ expenses, onExpensesChange }: ExpenseTrackerProps) {
     setDraft({ ...emptyDraft, category: '' })
   }
   const saveExpense = async () => {
-    if (!draft) return
-    if (!isValidRequiredAmount(draft.subtotal)) {
-      setReceiptError('Subtotal is missing or invalid.')
+    if (!draft || savingExpenseRef.current) return
+    const subtotal = draft.subtotal.trim()
+      ? draft.subtotal
+      : calculateMissingSubtotal(draft.subtotal, draft.total, draft.gst, draft.pst)
+    if (!isValidRequiredAmount(subtotal)) {
+      setReceiptError(draft.subtotal.trim()
+        ? 'Subtotal is invalid.'
+        : 'Enter a subtotal or a total so the subtotal can be calculated.')
       return
     }
     if (!isValidRequiredAmount(draft.gst)) {
       setReceiptError('GST is missing or invalid.')
       return
     }
+    savingExpenseRef.current = true
+    setIsSavingExpense(true)
     try {
-      await onExpensesChange([{ ...draft, id: crypto.randomUUID(), createdAt: new Date().toISOString() }, ...expenses])
+      await onExpensesChange([{ ...draft, subtotal, id: crypto.randomUUID(), createdAt: new Date().toISOString() }, ...expenses])
       setDraft(null); setRetryFile(null); setProcessingMessage('')
     } catch (error) {
       console.error('Could not save expense locally:', error)
-      setReceiptError(error instanceof Error ? error.message : 'Could not save expense locally.')
+      setReceiptError(errorMessage(error, 'Could not save expense locally.'))
+    } finally {
+      savingExpenseRef.current = false
+      setIsSavingExpense(false)
     }
   }
   const startEditingExpense = (expense: ExpenseRecord) => {
@@ -594,7 +604,10 @@ function ExpenseTracker({ expenses, onExpensesChange }: ExpenseTrackerProps) {
   const saveEditedExpense = async () => {
     if (!editingExpenseId || !editingDraft) return
     try {
-      await onExpensesChange(expenses.map((expense) => expense.id === editingExpenseId ? { ...editingDraft, id: expense.id, createdAt: expense.createdAt } : expense))
+      const subtotal = editingDraft.subtotal.trim()
+        ? editingDraft.subtotal
+        : calculateMissingSubtotal(editingDraft.subtotal, editingDraft.total, editingDraft.gst, editingDraft.pst)
+      await onExpensesChange(expenses.map((expense) => expense.id === editingExpenseId ? { ...editingDraft, subtotal, id: expense.id, createdAt: expense.createdAt } : expense))
       setEditingExpenseId(null)
       setEditingDraft(null)
     } catch (error) {
@@ -817,11 +830,14 @@ function ExpenseTracker({ expenses, onExpensesChange }: ExpenseTrackerProps) {
     return totals
   }, new Map<string, number>())]
     .sort(([a], [b]) => b.localeCompare(a))
+  const editingSubtotal = editingDraft
+    ? editingDraft.subtotal.trim() || calculateMissingSubtotal(editingDraft.subtotal, editingDraft.total, editingDraft.gst, editingDraft.pst)
+    : ''
   if (editingExpenseId && editingDraft) return (
     <section className="rounded-[28px] bg-white p-4 shadow-sm ring-1 ring-stone-200 sm:p-6">
       <div className="mb-5 flex items-start justify-between gap-3"><div><p className="text-xs font-semibold uppercase tracking-[0.2em] text-stone-500">Saved expense</p><h2 className="text-2xl font-black text-stone-900">Edit Expense</h2></div><PencilSquareIcon className="h-5 w-5 text-amber-900" /></div>
       {receiptError && <p role="alert" className="mb-3 text-sm text-red-700">{receiptError}</p>}
-      <div className="grid gap-3 sm:grid-cols-2">{[['merchant', 'Merchant / Supplier'], ['date', 'Expense date'], ['subtotal', 'Subtotal'], ['gst', 'GST'], ['pst', 'PST'], ['total', 'Total']].map(([field, label]) => <label key={field} className="rounded-2xl bg-stone-50 p-3 ring-1 ring-stone-200"><span className="mb-2 block text-sm font-semibold">{label}</span><input type={field === 'date' ? 'date' : field === 'merchant' ? 'text' : 'number'} step={field === 'merchant' ? undefined : '0.01'} value={editingDraft[field as keyof ExpenseDraft]} onChange={(event) => updateEditingDraft(field as keyof ExpenseDraft, event.target.value)} className="w-full rounded-2xl border border-stone-300 bg-white px-4 py-3 outline-none focus:border-amber-700" /></label>)}
+      <div className="grid gap-3 sm:grid-cols-2">{[['merchant', 'Merchant / Supplier'], ['date', 'Expense date'], ['subtotal', 'Subtotal'], ['gst', 'GST'], ['pst', 'PST (optional)'], ['total', 'Total']].map(([field, label]) => <label key={field} className="rounded-2xl bg-stone-50 p-3 ring-1 ring-stone-200"><span className="mb-2 block text-sm font-semibold">{field === 'subtotal' && !editingDraft.subtotal.trim() && editingSubtotal ? 'Subtotal (calculated)' : label}</span><input type={field === 'date' ? 'date' : field === 'merchant' ? 'text' : 'number'} step={field === 'merchant' ? undefined : '0.01'} value={field === 'subtotal' ? editingSubtotal : editingDraft[field as keyof ExpenseDraft]} onChange={(event) => updateEditingDraft(field as keyof ExpenseDraft, event.target.value)} className="w-full rounded-2xl border border-stone-300 bg-white px-4 py-3 outline-none focus:border-amber-700" /></label>)}
         <label className="rounded-2xl bg-stone-50 p-3 ring-1 ring-stone-200"><span className="mb-2 block text-sm font-semibold">Expense category</span><select value={editingDraft.category} onChange={(event) => updateEditingDraft('category', event.target.value)} className="w-full rounded-2xl border border-stone-300 bg-white px-4 py-3 outline-none">{CATEGORIES.map((category) => <option key={category}>{category}</option>)}</select></label>
         <label className="rounded-2xl bg-stone-50 p-3 ring-1 ring-stone-200 sm:col-span-2"><span className="mb-2 block text-sm font-semibold">Description / Notes</span><textarea value={editingDraft.description} onChange={(event) => updateEditingDraft('description', event.target.value)} rows={3} className="w-full rounded-2xl border border-stone-300 bg-white px-4 py-3 outline-none" /></label>
         <label className="rounded-2xl bg-stone-50 p-3 ring-1 ring-stone-200 sm:col-span-2"><span className="mb-2 block text-sm font-semibold">Receipt photo or document</span><input type="file" accept="image/jpeg,image/png,image/heic,image/heif,.heic,.heif,application/pdf,.pdf" onChange={(event) => event.target.files?.[0] && void replaceEditingAttachment(event.target.files[0])} className="block w-full text-sm text-stone-700" /><span className="mt-2 block text-xs text-stone-500">Attached: {editingDraft.attachmentName || 'None'}</span></label>
@@ -845,11 +861,11 @@ function ExpenseTracker({ expenses, onExpensesChange }: ExpenseTrackerProps) {
     <section className="rounded-[28px] bg-white p-4 shadow-sm ring-1 ring-stone-200 sm:p-6">
       <div className="mb-5 flex items-start justify-between gap-3"><div><p className="text-xs font-semibold uppercase tracking-[0.2em] text-stone-500">{draft.attachmentData ? 'Review before saving' : 'Manual entry'}</p><h2 className="text-2xl font-black text-stone-900">{draft.attachmentData ? 'Check receipt details' : 'New Expense'}</h2><p className="mt-1 text-sm text-stone-500">{draft.attachmentData ? 'Subtotal and GST are required; PST is optional.' : 'Enter expense details. Subtotal and GST are required; PST and receipt attachment are optional.'}</p><p className="mt-2 text-sm font-semibold text-emerald-700">{processingMessage}</p></div><PencilSquareIcon className="h-5 w-5 text-amber-900" /></div>
       {receiptError && <p role="alert" className="mb-3 text-sm text-red-700">{receiptError}</p>}
-      <div className="grid gap-3 sm:grid-cols-2">{[['merchant', 'Merchant'], ['date', 'Date'], ['subtotal', 'Subtotal'], ['gst', 'GST'], ['pst', 'PST (optional)'], ['total', 'Total'], ['invoiceNumber', 'Receipt number'], ['paymentMethod', 'Payment method']].map(([field, label]) => <label key={field} className="rounded-2xl bg-stone-50 p-3 ring-1 ring-stone-200"><span className="mb-2 block text-sm font-semibold">{label}</span><input type={field === 'date' ? 'date' : ['subtotal', 'gst', 'pst', 'total'].includes(field) ? 'number' : 'text'} step={['subtotal', 'gst', 'pst', 'total'].includes(field) ? '0.01' : undefined} value={draft[field as keyof ExpenseDraft]} onChange={(event) => updateDraft(field as keyof ExpenseDraft, event.target.value)} className="w-full rounded-2xl border border-stone-300 bg-white px-4 py-3 outline-none focus:border-amber-700" /></label>)}
+      <div className="grid gap-3 sm:grid-cols-2">{[['merchant', 'Merchant'], ['date', 'Date'], ['subtotal', 'Subtotal'], ['gst', 'GST'], ['pst', 'PST (optional)'], ['total', 'Total'], ['invoiceNumber', 'Receipt number'], ['paymentMethod', 'Payment method']].map(([field, label]) => <label key={field} className="rounded-2xl bg-stone-50 p-3 ring-1 ring-stone-200"><span className="mb-2 block text-sm font-semibold">{field === 'subtotal' && !draft.subtotal.trim() && calculateMissingSubtotal(draft.subtotal, draft.total, draft.gst, draft.pst) ? 'Subtotal (calculated)' : label}</span><input type={field === 'date' ? 'date' : ['subtotal', 'gst', 'pst', 'total'].includes(field) ? 'number' : 'text'} step={['subtotal', 'gst', 'pst', 'total'].includes(field) ? '0.01' : undefined} value={field === 'subtotal' ? draft.subtotal.trim() || calculateMissingSubtotal(draft.subtotal, draft.total, draft.gst, draft.pst) : draft[field as keyof ExpenseDraft]} onChange={(event) => updateDraft(field as keyof ExpenseDraft, event.target.value)} className="w-full rounded-2xl border border-stone-300 bg-white px-4 py-3 outline-none focus:border-amber-700" /></label>)}
         <label className="rounded-2xl bg-stone-50 p-3 ring-1 ring-stone-200"><span className="mb-2 block text-sm font-semibold">Category</span><select value={draft.category} onChange={(event) => updateDraft('category', event.target.value)} className="w-full rounded-2xl border border-stone-300 bg-white px-4 py-3 outline-none">{!draft.category && <option value="">Select category</option>}{CATEGORIES.map((category) => <option key={category}>{category}</option>)}</select></label>
         <label className="rounded-2xl bg-stone-50 p-3 ring-1 ring-stone-200 sm:col-span-2"><span className="mb-2 block text-sm font-semibold">Description</span><textarea value={draft.description} onChange={(event) => updateDraft('description', event.target.value)} rows={3} className="w-full rounded-2xl border border-stone-300 bg-white px-4 py-3 outline-none" /></label>
       </div>
-      <div className="mt-5 flex flex-wrap items-center gap-3"><button type="button" onClick={() => setDraft(null)} className="rounded-2xl bg-stone-200 px-4 py-3 text-sm font-semibold text-stone-800">Cancel</button><button type="button" onClick={saveExpense} className="flex items-center gap-2 rounded-2xl bg-amber-900 px-4 py-3 text-sm font-semibold text-white"><CheckCircleIcon className="h-5 w-5" /> Save Expense</button>{draft.attachmentName && <span className="text-xs text-stone-500">Attached: {draft.attachmentName}</span>}</div>
+      <div className="mt-5 flex flex-wrap items-center gap-3"><button type="button" disabled={isSavingExpense} onClick={() => setDraft(null)} className="rounded-2xl bg-stone-200 px-4 py-3 text-sm font-semibold text-stone-800 disabled:cursor-not-allowed disabled:opacity-50">Cancel</button><button type="button" disabled={isSavingExpense} onClick={saveExpense} className="flex items-center gap-2 rounded-2xl bg-amber-900 px-4 py-3 text-sm font-semibold text-white disabled:cursor-wait disabled:opacity-60"><CheckCircleIcon className="h-5 w-5" /> {isSavingExpense ? 'Saving…' : 'Save Expense'}</button>{draft.attachmentName && <span className="text-xs text-stone-500">Attached: {draft.attachmentName}</span>}</div>
     </section>
   )
 
