@@ -465,8 +465,13 @@ const getRemoteExpenses = async () => {
   }
 }
 
+const getLocalReceiptPath = (local: LocalRecord) =>
+  local.receiptPath
+  ?? local.expense.receiptPath
+  ?? (local.expense.attachmentData ? getReceiptPath(local.id) : null)
+
 const normalizeLocalRecord = (local: LocalRecord, remote?: RemoteRecord): LocalRecord => {
-  const localReceiptPath = local.receiptPath ?? local.expense.receiptPath ?? null
+  const localReceiptPath = getLocalReceiptPath(local)
   const isReplacement = localReceiptPath?.includes('/receipts/') ?? false
   const receiptPath = isReplacement
     ? localReceiptPath
@@ -492,15 +497,17 @@ const normalizeLocalRecord = (local: LocalRecord, remote?: RemoteRecord): LocalR
 }
 
 const storeRemoteRecord = async (remote: RemoteRecord, existing?: LocalRecord) => {
-  const sameReceipt = existing?.receiptPath === remote.receipt_path
+  const localReceiptPath = existing ? getLocalReceiptPath(existing) : null
+  const receiptPath = remote.receipt_path ?? localReceiptPath
+  const sameReceipt = localReceiptPath === receiptPath
   const expense: ExpenseRecord = {
     ...(existing?.expense ?? {}),
     ...remote.record,
     id: remote.id,
     attachmentData: sameReceipt ? existing?.expense.attachmentData ?? '' : '',
     thumbnailData: sameReceipt ? existing?.expense.thumbnailData : undefined,
-    receiptPath: remote.receipt_path,
-    attachmentAvailable: Boolean(remote.receipt_path),
+    receiptPath,
+    attachmentAvailable: Boolean(receiptPath),
   }
   await updateLocalStores((records, outbox) => {
     const localRequest = records.get(remote.id)
@@ -518,8 +525,8 @@ const storeRemoteRecord = async (remote: RemoteRecord, existing?: LocalRecord) =
         expense,
         updatedAt: remote.updated_at,
         deleted: remote.deleted,
-        receiptPath: remote.receipt_path,
-        thumbnailPath: remote.receipt_path ? getThumbnailPath(remote.receipt_path) : null,
+        receiptPath,
+        thumbnailPath: receiptPath ? getThumbnailPath(receiptPath) : null,
         receiptUploadPending: false,
         thumbnailUploadPending: false,
       } satisfies LocalRecord)
@@ -618,15 +625,17 @@ export const synchronizeExpenses = async (
       .filter((record) => !record.deleted)
       .map((record) => {
         const local = localById?.get(record.id)
-        const sameReceipt = local?.receiptPath === record.receipt_path
+        const localReceiptPath = local ? getLocalReceiptPath(local) : null
+        const receiptPath = record.receipt_path ?? localReceiptPath
+        const sameReceipt = localReceiptPath === receiptPath
         return {
           ...(local?.expense ?? {}),
           ...record.record,
           id: record.id,
           attachmentData: sameReceipt ? local?.expense.attachmentData ?? '' : '',
           thumbnailData: sameReceipt ? local?.expense.thumbnailData : undefined,
-          receiptPath: record.receipt_path,
-          attachmentAvailable: Boolean(record.receipt_path),
+          receiptPath,
+          attachmentAvailable: Boolean(receiptPath),
         }
       })
 

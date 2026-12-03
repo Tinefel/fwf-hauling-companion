@@ -404,7 +404,7 @@ function ImageReceiptPreview({ expense }: { expense: ExpenseRecord }) {
               className="max-h-32 max-w-full rounded-xl object-contain ring-1 ring-stone-200"
             />
           : <span className="flex h-32 w-48 max-w-full items-center justify-center rounded-xl bg-stone-100 px-3 text-center text-xs text-stone-500 ring-1 ring-stone-200">
-              {thumbnailUnavailable ? 'Receipt thumbnail unavailable' : 'Receipt thumbnail loading…'}
+              {thumbnailUnavailable ? 'Thumbnail unavailable' : 'Receipt thumbnail loading…'}
             </span>}
         <span className="mt-1 block text-xs font-semibold text-amber-900">Open full-size receipt</span>
       </a>
@@ -1039,7 +1039,7 @@ function ExpenseTracker({ expenses, onExpensesChange }: ExpenseTrackerProps) {
                   </div>
                   {expandedExpenseIds.has(expense.id) && (
                     <div id={`expense-receipt-${expense.id}`} className="mt-3">
-                      {expense.attachmentAvailable || expense.attachmentData
+                      {expense.receiptPath || expense.attachmentAvailable || expense.attachmentData
                         ? <>
                       {expense.attachmentType?.startsWith('image/')
                         ? <ImageReceiptPreview expense={expense} />
