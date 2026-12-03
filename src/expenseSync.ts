@@ -1,5 +1,9 @@
 import { ensureAnonymousSession, RECEIPTS_BUCKET, supabase } from './supabase'
 import type { ExpenseRecord } from './ExpenseTracker'
+import {
+  uploadReceiptThumbnailObject,
+} from './receiptThumbnailCache'
+import { getReceiptPath, getReplacementReceiptPath, getThumbnailPath } from './receiptMediaPaths'
 
 const DATABASE_NAME = 'fwf-hauling-expenses'
 const DATABASE_VERSION = 1
@@ -12,11 +16,15 @@ type LocalRecord = {
   expense: ExpenseRecord
   updatedAt: string
   deleted: boolean
+  receiptPath: string | null
+  thumbnailPath: string | null
+  receiptUploadPending: boolean
+  thumbnailUploadPending: boolean
 }
 
 type RemoteRecord = {
   id: string
-  record: Omit<ExpenseRecord, 'attachmentData'>
+  record: Omit<ExpenseRecord, 'attachmentData' | 'thumbnailData' | 'attachmentAvailable' | 'receiptPath'>
   receipt_path: string | null
   deleted: boolean
   updated_at: string
@@ -293,7 +301,22 @@ export const initializeLocalExpenses = async (legacyExpenses: ExpenseRecord[]) =
       const now = new Date().toISOString()
       legacyExpenses.forEach((expense) => {
         if (existing.has(expense.id)) return
-        const localRecord: LocalRecord = { id: expense.id, expense, updatedAt: now, deleted: false }
+        const receiptPath = expense.attachmentData ? getReceiptPath(expense.id) : null
+        const localExpense = {
+          ...expense,
+          receiptPath,
+          attachmentAvailable: Boolean(receiptPath),
+        }
+        const localRecord: LocalRecord = {
+          id: expense.id,
+          expense: localExpense,
+          updatedAt: now,
+          deleted: false,
+          receiptPath,
+          thumbnailPath: receiptPath ? getThumbnailPath(receiptPath) : null,
+          receiptUploadPending: Boolean(receiptPath),
+          thumbnailUploadPending: Boolean(localExpense.thumbnailData && receiptPath),
+        }
         records.put(localRecord)
         outbox.put(localRecord)
       })
@@ -316,9 +339,35 @@ export const saveLocalExpenses = async (
 
       nextExpenses.forEach((expense) => {
         const saved = current.get(expense.id)
-        if (saved && !saved.deleted && JSON.stringify(saved.expense) === JSON.stringify(expense)) return
+        const receiptChanged = Boolean(expense.attachmentData)
+          && expense.attachmentData !== saved?.expense.attachmentData
+        let receiptPath = saved?.receiptPath ?? expense.receiptPath ?? null
+        if (receiptChanged) {
+          receiptPath = saved?.receiptPath
+            ? getReplacementReceiptPath(expense.id)
+            : getReceiptPath(expense.id)
+        } else if (!receiptPath && expense.attachmentData) {
+          receiptPath = getReceiptPath(expense.id)
+        }
+        const thumbnailPath = receiptPath ? getThumbnailPath(receiptPath) : null
+        const localExpense: ExpenseRecord = {
+          ...expense,
+          receiptPath,
+          attachmentAvailable: Boolean(receiptPath || expense.attachmentData),
+        }
+        if (saved && !saved.deleted && JSON.stringify(saved.expense) === JSON.stringify(localExpense)) return
         const updatedAt = nextTimestamp(saved?.updatedAt)
-        const localRecord: LocalRecord = { id: expense.id, expense, updatedAt, deleted: false }
+        const localRecord: LocalRecord = {
+          id: expense.id,
+          expense: localExpense,
+          updatedAt,
+          deleted: false,
+          receiptPath,
+          thumbnailPath,
+          receiptUploadPending: receiptChanged || Boolean(saved?.receiptUploadPending),
+          thumbnailUploadPending: (receiptChanged || Boolean(saved?.thumbnailUploadPending))
+            && Boolean(expense.thumbnailData && expense.attachmentType.startsWith('image/')),
+        }
         records.put(localRecord)
         outbox.put(localRecord)
       })
@@ -332,6 +381,10 @@ export const saveLocalExpenses = async (
           expense: saved?.expense ?? expense,
           updatedAt: nextTimestamp(saved?.updatedAt),
           deleted: true,
+          receiptPath: saved?.receiptPath ?? null,
+          thumbnailPath: saved?.thumbnailPath ?? null,
+          receiptUploadPending: false,
+          thumbnailUploadPending: false,
         }
         records.put(localRecord)
         outbox.put(localRecord)
@@ -354,15 +407,6 @@ const dataUrlToBlob = (dataUrl: string) => {
   const bytes = Uint8Array.from(binary, (character) => character.charCodeAt(0))
   return new Blob([bytes], { type: mimeType })
 }
-
-const blobToDataUrl = (blob: Blob) => new Promise<string>((resolve, reject) => {
-  const reader = new FileReader()
-  reader.onload = () => typeof reader.result === 'string'
-    ? resolve(reader.result)
-    : reject(new Error('Could not read the downloaded receipt'))
-  reader.onerror = () => reject(reader.error ?? new Error('Could not read the downloaded receipt'))
-  reader.readAsDataURL(blob)
-})
 
 const getRemoteExpenses = async () => {
   const expenses: RemoteRecord[] = []
@@ -421,19 +465,42 @@ const getRemoteExpenses = async () => {
   }
 }
 
-const getReceiptPath = (id: string) => `${id}/receipt`
+const normalizeLocalRecord = (local: LocalRecord, remote?: RemoteRecord): LocalRecord => {
+  const localReceiptPath = local.receiptPath ?? local.expense.receiptPath ?? null
+  const isReplacement = localReceiptPath?.includes('/receipts/') ?? false
+  const receiptPath = isReplacement
+    ? localReceiptPath
+    : remote?.receipt_path ?? localReceiptPath ?? (local.expense.attachmentData ? getReceiptPath(local.id) : null)
+  const remoteHasThisReceipt = Boolean(remote?.receipt_path && remote.receipt_path === receiptPath)
+  return {
+    ...local,
+    expense: {
+      ...local.expense,
+      receiptPath,
+      attachmentAvailable: Boolean(receiptPath || local.expense.attachmentData),
+    },
+    receiptPath,
+    thumbnailPath: localReceiptPath === receiptPath && local.thumbnailPath
+      ? local.thumbnailPath
+      : receiptPath ? getThumbnailPath(receiptPath) : null,
+    receiptUploadPending: remoteHasThisReceipt
+      ? false
+      : local.receiptUploadPending ?? Boolean(local.expense.attachmentData),
+    thumbnailUploadPending: local.thumbnailUploadPending
+      ?? Boolean(!remote && local.expense.thumbnailData && local.expense.attachmentType.startsWith('image/')),
+  }
+}
 
 const storeRemoteRecord = async (remote: RemoteRecord, existing?: LocalRecord) => {
+  const sameReceipt = existing?.receiptPath === remote.receipt_path
   const expense: ExpenseRecord = {
     ...(existing?.expense ?? {}),
     ...remote.record,
     id: remote.id,
-    attachmentData: existing?.expense.attachmentData ?? '',
-  }
-  if (!remote.deleted && remote.receipt_path && !expense.attachmentData) {
-    const { data, error } = await supabase.storage.from(RECEIPTS_BUCKET).download(remote.receipt_path)
-    if (error) throw error
-    expense.attachmentData = await blobToDataUrl(data)
+    attachmentData: sameReceipt ? existing?.expense.attachmentData ?? '' : '',
+    thumbnailData: sameReceipt ? existing?.expense.thumbnailData : undefined,
+    receiptPath: remote.receipt_path,
+    attachmentAvailable: Boolean(remote.receipt_path),
   }
   await updateLocalStores((records, outbox) => {
     const localRequest = records.get(remote.id)
@@ -451,6 +518,10 @@ const storeRemoteRecord = async (remote: RemoteRecord, existing?: LocalRecord) =
         expense,
         updatedAt: remote.updated_at,
         deleted: remote.deleted,
+        receiptPath: remote.receipt_path,
+        thumbnailPath: remote.receipt_path ? getThumbnailPath(remote.receipt_path) : null,
+        receiptUploadPending: false,
+        thumbnailUploadPending: false,
       } satisfies LocalRecord)
       outbox.delete(remote.id)
     }
@@ -460,34 +531,69 @@ const storeRemoteRecord = async (remote: RemoteRecord, existing?: LocalRecord) =
 }
 
 const removeOutboxIfUnchanged = async (sent: LocalRecord) => {
-  await updateLocalStores((_records, outbox) => {
+  await updateLocalStores((records, outbox) => {
     const request = outbox.get(sent.id)
     request.onsuccess = () => {
       const current = request.result as LocalRecord | undefined
+      const comparableExpense = (expense: ExpenseRecord) => {
+        const { receiptPath: _receiptPath, attachmentAvailable: _attachmentAvailable, ...data } = expense
+        void _receiptPath
+        void _attachmentAvailable
+        return JSON.stringify(data)
+      }
       if (
         current?.updatedAt === sent.updatedAt
         && current.deleted === sent.deleted
-        && JSON.stringify(current.expense) === JSON.stringify(sent.expense)
+        && comparableExpense(current.expense) === comparableExpense(sent.expense)
       ) {
         outbox.delete(sent.id)
+        records.put({
+          ...current,
+          expense: {
+            ...current.expense,
+            attachmentData: sent.receiptPath ? '' : current.expense.attachmentData,
+            receiptPath: sent.receiptPath,
+            attachmentAvailable: Boolean(sent.receiptPath || current.expense.attachmentData),
+          },
+          receiptPath: sent.receiptPath,
+          thumbnailPath: sent.thumbnailPath,
+          receiptUploadPending: false,
+          thumbnailUploadPending: false,
+        })
       }
     }
   })
 }
 
 const uploadPendingRecord = async (local: LocalRecord) => {
-  let receiptPath: string | null = null
-  const { attachmentData, ...record } = local.expense
-  if (!local.deleted && attachmentData) {
-    receiptPath = getReceiptPath(local.id)
+  const receiptPath = local.deleted ? null : local.receiptPath
+  const {
+    attachmentData,
+    thumbnailData,
+    ...recordWithLocalFields
+  } = local.expense
+  const { attachmentAvailable, receiptPath: _recordReceiptPath, ...record } = recordWithLocalFields
+  void attachmentAvailable
+  void _recordReceiptPath
+  if (!local.deleted && attachmentData && local.receiptUploadPending && receiptPath) {
     const receipt = dataUrlToBlob(attachmentData)
     const { error: uploadError } = await supabase.storage
       .from(RECEIPTS_BUCKET)
       .upload(receiptPath, receipt, {
-        upsert: true,
+        upsert: false,
         contentType: receipt.type,
       })
-    if (uploadError) throw uploadError
+    if (uploadError) {
+      const alreadyExists = typeof uploadError === 'object'
+        && uploadError !== null
+        && (('status' in uploadError && uploadError.status === 409)
+          || ('statusCode' in uploadError && uploadError.statusCode === '409')
+          || ('code' in uploadError && uploadError.code === 'ResourceAlreadyExists'))
+      if (!alreadyExists) throw uploadError
+    }
+  }
+  if (!local.deleted && thumbnailData && local.thumbnailUploadPending && local.thumbnailPath) {
+    await uploadReceiptThumbnailObject(local.thumbnailPath, dataUrlToBlob(thumbnailData))
   }
 
   const { error } = await supabase.from(EXPENSES_TABLE).upsert({
@@ -512,11 +618,15 @@ export const synchronizeExpenses = async (
       .filter((record) => !record.deleted)
       .map((record) => {
         const local = localById?.get(record.id)
+        const sameReceipt = local?.receiptPath === record.receipt_path
         return {
           ...(local?.expense ?? {}),
           ...record.record,
           id: record.id,
-          attachmentData: local?.expense.attachmentData ?? '',
+          attachmentData: sameReceipt ? local?.expense.attachmentData ?? '' : '',
+          thumbnailData: sameReceipt ? local?.expense.thumbnailData : undefined,
+          receiptPath: record.receipt_path,
+          attachmentAvailable: Boolean(record.receipt_path),
         }
       })
 
@@ -526,13 +636,17 @@ export const synchronizeExpenses = async (
   publishSnapshot({ confirmedExpenses: toConfirmedExpenses(remoteRecords) })
 
   await localInitialization
-  const localRecords = await readAll<LocalRecord>(RECORDS_STORE)
-  const pendingRecords = await readAll<LocalRecord>(OUTBOX_STORE)
+  const remoteById = new Map(remoteRecords.map((record) => [record.id, record]))
+  const localRecords = (await readAll<LocalRecord>(RECORDS_STORE))
+    .map((record) => normalizeLocalRecord(record, remoteById.get(record.id)))
+  const pendingRecords = (await readAll<LocalRecord>(OUTBOX_STORE))
+    .map((record) => normalizeLocalRecord(record, remoteById.get(record.id)))
   const localById = new Map(localRecords.map((record) => [record.id, record]))
   const pendingById = new Map(pendingRecords.map((record) => [record.id, record]))
-  const remoteById = new Map(remoteRecords.map((record) => [record.id, record]))
   publishSnapshot({
-    localExpenses: localRecords.filter((record) => !record.deleted).map((record) => record.expense),
+    localExpenses: localRecords
+      .filter((record) => !record.deleted)
+      .map((record) => record.expense),
     confirmedExpenses: toConfirmedExpenses(remoteRecords, localById),
   })
 
@@ -555,7 +669,8 @@ export const synchronizeExpenses = async (
     pendingById.set(local.id, local)
   }
 
-  const queuedRecords = await readAll<LocalRecord>(OUTBOX_STORE)
+  const queuedRecords = (await readAll<LocalRecord>(OUTBOX_STORE))
+    .map((record) => normalizeLocalRecord(record, remoteById.get(record.id)))
   for (let index = 0; index < queuedRecords.length; index += 4) {
     await Promise.all(queuedRecords.slice(index, index + 4).map(uploadPendingRecord))
   }
@@ -575,14 +690,20 @@ export const synchronizeExpenses = async (
     }))
   }
 
-  const finalLocalRecords = await readAll<LocalRecord>(RECORDS_STORE)
+  const latestRemoteById = new Map(latestRemoteRecords.map((record) => [record.id, record]))
+  const finalLocalRecords = (await readAll<LocalRecord>(RECORDS_STORE))
+    .map((record) => normalizeLocalRecord(record, latestRemoteById.get(record.id)))
   const finalLocalById = new Map(finalLocalRecords.map((record) => [record.id, record]))
   const confirmedExpenses = toConfirmedExpenses(latestRemoteRecords, finalLocalById)
 
   const result = {
     localExpenses: finalLocalRecords
       .filter((record) => !record.deleted)
-      .map((record) => record.expense),
+      .map((record) => ({
+        ...record.expense,
+        receiptPath: record.receiptPath,
+        attachmentAvailable: Boolean(record.receiptPath || record.expense.attachmentData),
+      })),
     confirmedExpenses,
   }
   publishSnapshot(result)

@@ -1,9 +1,15 @@
-import { useRef, useState, type MouseEvent } from 'react'
+import { useEffect, useRef, useState, type MouseEvent } from 'react'
 import { CameraIcon, CheckCircleIcon, DocumentArrowUpIcon, DocumentTextIcon, PencilSquareIcon, PhotoIcon, TruckIcon } from '@heroicons/react/24/outline'
 import JSZip from 'jszip'
 import * as XLSX from 'xlsx'
 import type { ExtractedReceipt, ReceiptApiResponse, ReceiptTimings } from './receiptTypes'
 import { amountInCents, calculateMissingSubtotal, isValidRequiredAmount } from './expenseAmounts'
+import {
+  createReceiptThumbnailDataUrl,
+  createReceiptThumbnailDataUrlFromBlob,
+  loadFullSizeReceipt,
+  loadReceiptThumbnail,
+} from './receiptThumbnailCache'
 
 export type ExpenseRecord = {
   id: string
@@ -23,6 +29,9 @@ export type ExpenseRecord = {
   attachmentType: string
   attachmentData: string
   createdAt: string
+  thumbnailData?: string
+  receiptPath?: string | null
+  attachmentAvailable?: boolean
 }
 
 type ExpenseTrackerProps = {
@@ -31,6 +40,7 @@ type ExpenseTrackerProps = {
 }
 
 type ExpenseDraft = Omit<ExpenseRecord, 'id' | 'createdAt'>
+type ExpenseDraftField = Exclude<keyof ExpenseDraft, 'thumbnailData' | 'receiptPath' | 'attachmentAvailable'>
 
 const CATEGORIES = ['Fuel / Gas', 'Maintenance & Repairs', 'Parts', 'Vehicle / Truck', 'Insurance / Licensing & Registration', 'Meals', 'Advertising / Marketing', 'Miscellaneous']
 const canonicalCategory = (value: string | null) => {
@@ -163,7 +173,7 @@ const scanReceipt = async (
   file: File,
   onProgress: (progress: ScanProgress) => void,
   onPreparedFile: (file: File) => void,
-): Promise<{ receipt: ExtractedReceipt; attachmentData: string; attachmentName: string; attachmentType: string }> => {
+): Promise<{ receipt: ExtractedReceipt; thumbnailData?: string; attachmentName: string; attachmentType: string }> => {
   let outcome = 'failed'
   let uploaded: File | null = null
   const client: ClientTimings = { compressMs: null, encodeMs: null, roundTripMs: null }
@@ -176,31 +186,36 @@ const scanReceipt = async (
     client.compressMs = performance.now() - compressStartedAt
     onPreparedFile(uploaded)
     const encodeStartedAt = performance.now()
-    const attachmentData = await withTimeout(readDataUrl(uploaded), CLIENT_TIMEOUT_MS, 'Preparing the receipt image timed out.')
-    const separator = attachmentData.indexOf(',')
+    let preparedDataUrl = await withTimeout(readDataUrl(uploaded), CLIENT_TIMEOUT_MS, 'Preparing the receipt image timed out.')
+    const separator = preparedDataUrl.indexOf(',')
     if (separator < 0) throw new Error('Could not prepare the receipt for upload.')
     const mimeType = uploaded.type || 'application/octet-stream'
-    const payload = { mimeType, data: attachmentData.slice(separator + 1) }
+    let payload = JSON.stringify({ mimeType, data: preparedDataUrl.slice(separator + 1) })
     client.encodeMs = performance.now() - encodeStartedAt
     const timeoutMessage = `Receipt scan timed out after ${CLIENT_TIMEOUT_MS / 1000} seconds with no response from the server. Check your connection and try again.`
     onProgress({ stage: 'uploading', uploadFraction: 0 })
     requestStartedAt = performance.now()
     const response = await postReceipt(
-      JSON.stringify(payload),
+      payload,
       (fraction) => onProgress(fraction >= 1 ? { stage: 'reading', uploadFraction: 1 } : { stage: 'uploading', uploadFraction: fraction }),
       timeoutMessage,
     )
     client.roundTripMs = performance.now() - requestStartedAt
+    preparedDataUrl = ''
+    payload = ''
     const { body } = response
     serverTimings = body?.timings
     const isOk = response.status >= 200 && response.status < 300
     if (!isOk || !body || 'error' in body) throw new Error(body && 'error' in body ? body.error : fallbackErrorFor(response.status))
+    const thumbnailData = file.type.startsWith('image/')
+      ? await createReceiptThumbnailDataUrlFromBlob(file)
+      : undefined
     outcome = 'ok'
     return {
       receipt: body,
-      attachmentData,
-      attachmentName: uploaded.name,
-      attachmentType: mimeType,
+      thumbnailData,
+      attachmentName: file.name,
+      attachmentType: file.type || mimeType,
     }
   } finally {
     if (client.roundTripMs == null && requestStartedAt != null) client.roundTripMs = performance.now() - requestStartedAt
@@ -323,43 +338,105 @@ const attachmentFromDataUrl = (dataUrl: string, fallbackType: string) => {
 }
 function ImageReceiptPreview({ expense }: { expense: ExpenseRecord }) {
   const [error, setError] = useState('')
+  const [unavailableThumbnailSource, setUnavailableThumbnailSource] = useState<string | null>(null)
+  const [thumbnail, setThumbnail] = useState<{ source: string; url: string } | null>(null)
+  const thumbnailSource = expense.receiptPath || expense.thumbnailData || expense.attachmentData
+  const thumbnailUrl = thumbnail?.source === thumbnailSource ? thumbnail.url : null
+  const thumbnailUnavailable = unavailableThumbnailSource === thumbnailSource
+  useEffect(() => {
+    let active = true
+    void loadReceiptThumbnail({
+      expenseId: expense.id,
+      receiptPath: expense.receiptPath,
+      attachmentData: expense.attachmentData,
+      thumbnailData: expense.thumbnailData,
+      attachmentType: expense.attachmentType,
+    })
+      .then((url) => {
+        if (active) {
+          setThumbnail({ source: thumbnailSource, url })
+          setUnavailableThumbnailSource(null)
+        }
+      })
+      .catch((reason: unknown) => {
+        console.error('Could not load a receipt thumbnail:', reason)
+        if (active) {
+          setUnavailableThumbnailSource(thumbnailSource)
+          setError(errorMessage(reason, 'Receipt thumbnail is not available yet.'))
+        }
+      })
+    return () => { active = false }
+  }, [expense.id, expense.receiptPath, expense.attachmentData, expense.thumbnailData, expense.attachmentType, thumbnailSource])
+
   const openOriginal = (event: MouseEvent<HTMLAnchorElement>) => {
+    event.preventDefault()
     setError('')
-    try {
-      const { blob } = attachmentFromDataUrl(expense.attachmentData, expense.attachmentType)
-      const url = URL.createObjectURL(blob)
-      event.currentTarget.href = url
-      window.setTimeout(() => URL.revokeObjectURL(url), 60_000)
-    } catch (reason) {
-      event.preventDefault()
-      console.error('Could not open original receipt:', reason)
-      setError(reason instanceof Error ? reason.message : 'Could not open the original receipt.')
+    const newWindow = window.open('about:blank', '_blank')
+    if (!newWindow) {
+      setError('Allow pop-ups to open the full-size receipt.')
+      return
     }
-  }
-  const handleImageError = () => {
-    const message = 'The receipt preview could not be displayed. Try opening the original receipt.'
-    console.error('Could not display receipt preview:', expense.id)
-    setError(message)
+    newWindow.opener = null
+    void loadFullSizeReceipt(expense).then((blob) => {
+      const url = URL.createObjectURL(blob)
+      newWindow.location.href = url
+      window.setTimeout(() => URL.revokeObjectURL(url), 60_000)
+    }).catch((reason: unknown) => {
+      newWindow.close()
+      console.error('Could not open original receipt:', reason)
+      setError(errorMessage(reason, 'Could not open the original receipt.'))
+    })
   }
 
   return (
     <>
       <a
         href="#receipt"
-        target="_blank"
-        rel="noopener noreferrer"
         aria-label={`Open full-size receipt for ${expense.merchant || 'unnamed merchant'}`}
         onClick={openOriginal}
       >
-        <img
-          src={expense.attachmentData}
-          alt={`Receipt for ${expense.merchant || 'unnamed merchant'}`}
-          loading="lazy"
-          decoding="async"
-          onError={handleImageError}
-          className="max-h-32 max-w-full rounded-xl object-contain ring-1 ring-stone-200"
-        />
+        {thumbnailUrl
+          ? <img
+              src={thumbnailUrl}
+              alt={`Receipt for ${expense.merchant || 'unnamed merchant'}`}
+              loading="lazy"
+              decoding="async"
+              className="max-h-32 max-w-full rounded-xl object-contain ring-1 ring-stone-200"
+            />
+          : <span className="flex h-32 w-48 max-w-full items-center justify-center rounded-xl bg-stone-100 px-3 text-center text-xs text-stone-500 ring-1 ring-stone-200">
+              {thumbnailUnavailable ? 'Receipt thumbnail unavailable' : 'Receipt thumbnail loading…'}
+            </span>}
         <span className="mt-1 block text-xs font-semibold text-amber-900">Open full-size receipt</span>
+      </a>
+      {error && <p role="alert" className="mt-2 text-sm text-red-700">{error}</p>}
+    </>
+  )
+}
+function FullSizeReceiptLink({ expense }: { expense: ExpenseRecord }) {
+  const [error, setError] = useState('')
+  const openOriginal = (event: MouseEvent<HTMLAnchorElement>) => {
+    event.preventDefault()
+    setError('')
+    const newWindow = window.open('about:blank', '_blank')
+    if (!newWindow) {
+      setError('Allow pop-ups to open the full-size receipt.')
+      return
+    }
+    newWindow.opener = null
+    void loadFullSizeReceipt(expense).then((blob) => {
+      const url = URL.createObjectURL(blob)
+      newWindow.location.href = url
+      window.setTimeout(() => URL.revokeObjectURL(url), 60_000)
+    }).catch((reason: unknown) => {
+      newWindow.close()
+      console.error('Could not open original receipt:', reason)
+      setError(errorMessage(reason, 'Could not open the original receipt.'))
+    })
+  }
+  return (
+    <>
+      <a href="#receipt" onClick={openOriginal} className="text-sm font-semibold text-amber-900 underline">
+        Open receipt{expense.attachmentName ? `: ${expense.attachmentName}` : ''}
       </a>
       {error && <p role="alert" className="mt-2 text-sm text-red-700">{error}</p>}
     </>
@@ -495,6 +572,7 @@ const sortedByExpenseDate = (items: ExpenseRecord[]) => [...items].sort((a, b) =
 
 function ExpenseTracker({ expenses, onExpensesChange }: ExpenseTrackerProps) {
   const [draft, setDraft] = useState<ExpenseDraft | null>(null)
+  const [pendingReceiptFile, setPendingReceiptFile] = useState<File | null>(null)
   const [selectedExpense, setSelectedExpense] = useState<ExpenseRecord | null>(null)
   const [scan, setScan] = useState<ScanState | null>(null)
   const isScanning = scan !== null
@@ -528,7 +606,7 @@ function ExpenseTracker({ expenses, onExpensesChange }: ExpenseTrackerProps) {
     const isPdf = file.type === 'application/pdf'
     let previewUrl: string | null = null
     setScan({ fileName: file.name, isPdf, previewUrl, stage: 'compressing', uploadFraction: 0 })
-    setReceiptError(''); setRetryFile(file); setDraft(null); setProcessingMessage('')
+    setReceiptError(''); setRetryFile(file); setDraft(null); setPendingReceiptFile(null); setProcessingMessage('')
     try {
       const onProgress = (progress: ScanProgress) => setScan((current) => current ? { ...current, ...progress } : current)
       const result = await scanReceipt(file, onProgress, (preparedFile) => {
@@ -539,7 +617,15 @@ function ExpenseTracker({ expenses, onExpensesChange }: ExpenseTrackerProps) {
       setScan((current) => current ? { ...current, stage: 'done', uploadFraction: 1 } : current)
       const donePauseMs = window.matchMedia('(prefers-reduced-motion: reduce)').matches ? DONE_REDUCED_MOTION_MS : DONE_ANIMATION_MS
       await new Promise<void>((resolve) => { setTimeout(resolve, donePauseMs) })
-      setDraft({ ...emptyDraft, ...receiptToDraft(result.receipt), attachmentName: result.attachmentName, attachmentType: result.attachmentType, attachmentData: result.attachmentData })
+      setDraft({
+        ...emptyDraft,
+        ...receiptToDraft(result.receipt),
+        attachmentName: result.attachmentName,
+        attachmentType: result.attachmentType,
+        attachmentData: '',
+        thumbnailData: result.thumbnailData,
+      })
+      setPendingReceiptFile(file)
       setProcessingMessage('Receipt information found. Review the fields before saving.')
     } catch (error) {
       setReceiptError(errorMessage(error, 'Receipt scanning failed. Please try again.'))
@@ -551,12 +637,19 @@ function ExpenseTracker({ expenses, onExpensesChange }: ExpenseTrackerProps) {
     }
   }
   const captureButtonClass = `flex flex-col items-center justify-center rounded-2xl bg-stone-50 p-5 text-center ring-1 ring-stone-200 transition ${isScanning ? 'cursor-not-allowed opacity-50' : 'cursor-pointer hover:bg-amber-50'}`
-  const updateDraft = (field: keyof ExpenseDraft, value: string) => setDraft((current) => current ? { ...current, [field]: value } : current)
+  const updateDraft = (field: ExpenseDraftField, value: string) => setDraft((current) => current ? { ...current, [field]: value } : current)
   const startManualEntry = () => {
     setReceiptError('')
     setRetryFile(null)
+    setPendingReceiptFile(null)
     setProcessingMessage('Enter the subtotal and GST amount. PST is optional.')
     setDraft({ ...emptyDraft, category: '' })
+  }
+  const cancelExpenseDraft = () => {
+    setDraft(null)
+    setPendingReceiptFile(null)
+    setRetryFile(null)
+    setReceiptError('')
   }
   const saveExpense = async () => {
     if (!draft || savingExpenseRef.current) return
@@ -576,8 +669,21 @@ function ExpenseTracker({ expenses, onExpensesChange }: ExpenseTrackerProps) {
     savingExpenseRef.current = true
     setIsSavingExpense(true)
     try {
-      await onExpensesChange([{ ...draft, subtotal, id: crypto.randomUUID(), createdAt: new Date().toISOString() }, ...expenses])
-      setDraft(null); setRetryFile(null); setProcessingMessage('')
+      const attachmentData = draft.attachmentData || (pendingReceiptFile
+        ? await withTimeout(readDataUrl(pendingReceiptFile), CLIENT_TIMEOUT_MS, 'Saving the original receipt timed out.')
+        : '')
+      const thumbnailData = attachmentData && draft.attachmentType.startsWith('image/')
+        ? draft.thumbnailData ?? await createReceiptThumbnailDataUrl(attachmentData, draft.attachmentType)
+        : undefined
+      await onExpensesChange([{
+        ...draft,
+        attachmentData,
+        subtotal,
+        thumbnailData,
+        id: crypto.randomUUID(),
+        createdAt: new Date().toISOString(),
+      }, ...expenses])
+      setDraft(null); setPendingReceiptFile(null); setRetryFile(null); setProcessingMessage('')
     } catch (error) {
       console.error('Could not save expense locally:', error)
       setReceiptError(errorMessage(error, 'Could not save expense locally.'))
@@ -591,11 +697,21 @@ function ExpenseTracker({ expenses, onExpensesChange }: ExpenseTrackerProps) {
     setEditingExpenseId(expense.id)
     setEditingDraft({ ...expense, category: canonicalCategory(expense.category) })
   }
-  const updateEditingDraft = (field: keyof ExpenseDraft, value: string) => setEditingDraft((current) => current ? { ...current, [field]: value } : current)
+  const updateEditingDraft = (field: ExpenseDraftField, value: string) => setEditingDraft((current) => current ? { ...current, [field]: value } : current)
   const replaceEditingAttachment = async (file: File) => {
     try {
+      const attachmentType = file.type || 'application/octet-stream'
+      const thumbnailData = attachmentType.startsWith('image/')
+        ? await withTimeout(
+          createReceiptThumbnailDataUrlFromBlob(file),
+          CLIENT_TIMEOUT_MS,
+          'Preparing the receipt thumbnail timed out',
+        )
+        : undefined
       const attachmentData = await withTimeout(readDataUrl(file), CLIENT_TIMEOUT_MS, 'Attaching receipt timed out')
-      setEditingDraft((current) => current ? { ...current, attachmentName: file.name, attachmentType: file.type || 'application/octet-stream', attachmentData } : current)
+      setEditingDraft((current) => current
+        ? { ...current, attachmentName: file.name, attachmentType, attachmentData, thumbnailData }
+        : current)
     } catch (error) {
       setReceiptError(error instanceof Error ? error.message : 'Could not replace the receipt attachment.')
     }
@@ -606,7 +722,9 @@ function ExpenseTracker({ expenses, onExpensesChange }: ExpenseTrackerProps) {
       const subtotal = editingDraft.subtotal.trim()
         ? editingDraft.subtotal
         : calculateMissingSubtotal(editingDraft.subtotal, editingDraft.total, editingDraft.gst, editingDraft.pst)
-      await onExpensesChange(expenses.map((expense) => expense.id === editingExpenseId ? { ...editingDraft, subtotal, id: expense.id, createdAt: expense.createdAt } : expense))
+      await onExpensesChange(expenses.map((expense) => expense.id === editingExpenseId
+        ? { ...editingDraft, subtotal, id: expense.id, createdAt: expense.createdAt }
+        : expense))
       setEditingExpenseId(null)
       setEditingDraft(null)
     } catch (error) {
@@ -833,7 +951,7 @@ function ExpenseTracker({ expenses, onExpensesChange }: ExpenseTrackerProps) {
     <section className="rounded-[28px] bg-white p-4 shadow-sm ring-1 ring-stone-200 sm:p-6">
       <div className="mb-5 flex items-start justify-between gap-3"><div><p className="text-xs font-semibold uppercase tracking-[0.2em] text-stone-500">Saved expense</p><h2 className="text-2xl font-black text-stone-900">Edit Expense</h2></div><PencilSquareIcon className="h-5 w-5 text-amber-900" /></div>
       {receiptError && <p role="alert" className="mb-3 text-sm text-red-700">{receiptError}</p>}
-      <div className="grid gap-3 sm:grid-cols-2">{[['merchant', 'Merchant / Supplier'], ['date', 'Expense date'], ['subtotal', 'Subtotal'], ['gst', 'GST'], ['pst', 'PST (optional)'], ['total', 'Total']].map(([field, label]) => <label key={field} className="rounded-2xl bg-stone-50 p-3 ring-1 ring-stone-200"><span className="mb-2 block text-sm font-semibold">{field === 'subtotal' && !editingDraft.subtotal.trim() && editingSubtotal ? 'Subtotal (calculated)' : label}</span><input type={field === 'date' ? 'date' : field === 'merchant' ? 'text' : 'number'} step={field === 'merchant' ? undefined : '0.01'} value={field === 'subtotal' ? editingSubtotal : editingDraft[field as keyof ExpenseDraft]} onChange={(event) => updateEditingDraft(field as keyof ExpenseDraft, event.target.value)} className="w-full rounded-2xl border border-stone-300 bg-white px-4 py-3 outline-none focus:border-amber-700" /></label>)}
+      <div className="grid gap-3 sm:grid-cols-2">{[['merchant', 'Merchant / Supplier'], ['date', 'Expense date'], ['subtotal', 'Subtotal'], ['gst', 'GST'], ['pst', 'PST (optional)'], ['total', 'Total']].map(([field, label]) => <label key={field} className="rounded-2xl bg-stone-50 p-3 ring-1 ring-stone-200"><span className="mb-2 block text-sm font-semibold">{field === 'subtotal' && !editingDraft.subtotal.trim() && editingSubtotal ? 'Subtotal (calculated)' : label}</span><input type={field === 'date' ? 'date' : field === 'merchant' ? 'text' : 'number'} step={field === 'merchant' ? undefined : '0.01'} value={field === 'subtotal' ? editingSubtotal : editingDraft[field as ExpenseDraftField]} onChange={(event) => updateEditingDraft(field as ExpenseDraftField, event.target.value)} className="w-full rounded-2xl border border-stone-300 bg-white px-4 py-3 outline-none focus:border-amber-700" /></label>)}
         <label className="rounded-2xl bg-stone-50 p-3 ring-1 ring-stone-200"><span className="mb-2 block text-sm font-semibold">Expense category</span><select value={editingDraft.category} onChange={(event) => updateEditingDraft('category', event.target.value)} className="w-full rounded-2xl border border-stone-300 bg-white px-4 py-3 outline-none">{CATEGORIES.map((category) => <option key={category}>{category}</option>)}</select></label>
         <label className="rounded-2xl bg-stone-50 p-3 ring-1 ring-stone-200 sm:col-span-2"><span className="mb-2 block text-sm font-semibold">Description / Notes</span><textarea value={editingDraft.description} onChange={(event) => updateEditingDraft('description', event.target.value)} rows={3} className="w-full rounded-2xl border border-stone-300 bg-white px-4 py-3 outline-none" /></label>
         <label className="rounded-2xl bg-stone-50 p-3 ring-1 ring-stone-200 sm:col-span-2"><span className="mb-2 block text-sm font-semibold">Receipt photo or document</span><input type="file" accept="image/jpeg,image/png,image/heic,image/heif,.heic,.heif,application/pdf,.pdf" onChange={(event) => event.target.files?.[0] && void replaceEditingAttachment(event.target.files[0])} className="block w-full text-sm text-stone-700" /><span className="mt-2 block text-xs text-stone-500">Attached: {editingDraft.attachmentName || 'None'}</span></label>
@@ -855,13 +973,13 @@ function ExpenseTracker({ expenses, onExpensesChange }: ExpenseTrackerProps) {
 
   if (draft) return (
     <section className="rounded-[28px] bg-white p-4 shadow-sm ring-1 ring-stone-200 sm:p-6">
-      <div className="mb-5 flex items-start justify-between gap-3"><div><p className="text-xs font-semibold uppercase tracking-[0.2em] text-stone-500">{draft.attachmentData ? 'Review before saving' : 'Manual entry'}</p><h2 className="text-2xl font-black text-stone-900">{draft.attachmentData ? 'Check receipt details' : 'New Expense'}</h2><p className="mt-1 text-sm text-stone-500">{draft.attachmentData ? 'Subtotal and GST are required; PST is optional.' : 'Enter expense details. Subtotal and GST are required; PST and receipt attachment are optional.'}</p><p className="mt-2 text-sm font-semibold text-emerald-700">{processingMessage}</p></div><PencilSquareIcon className="h-5 w-5 text-amber-900" /></div>
+      <div className="mb-5 flex items-start justify-between gap-3"><div><p className="text-xs font-semibold uppercase tracking-[0.2em] text-stone-500">{draft.attachmentName ? 'Review before saving' : 'Manual entry'}</p><h2 className="text-2xl font-black text-stone-900">{draft.attachmentName ? 'Check receipt details' : 'New Expense'}</h2><p className="mt-1 text-sm text-stone-500">{draft.attachmentName ? 'Subtotal and GST are required; PST is optional.' : 'Enter expense details. Subtotal and GST are required; PST and receipt attachment are optional.'}</p><p className="mt-2 text-sm font-semibold text-emerald-700">{processingMessage}</p></div><PencilSquareIcon className="h-5 w-5 text-amber-900" /></div>
       {receiptError && <p role="alert" className="mb-3 text-sm text-red-700">{receiptError}</p>}
-      <div className="grid gap-3 sm:grid-cols-2">{[['merchant', 'Merchant'], ['date', 'Date'], ['subtotal', 'Subtotal'], ['gst', 'GST'], ['pst', 'PST (optional)'], ['total', 'Total'], ['invoiceNumber', 'Receipt number'], ['paymentMethod', 'Payment method']].map(([field, label]) => <label key={field} className="rounded-2xl bg-stone-50 p-3 ring-1 ring-stone-200"><span className="mb-2 block text-sm font-semibold">{field === 'subtotal' && !draft.subtotal.trim() && calculateMissingSubtotal(draft.subtotal, draft.total, draft.gst, draft.pst) ? 'Subtotal (calculated)' : label}</span><input type={field === 'date' ? 'date' : ['subtotal', 'gst', 'pst', 'total'].includes(field) ? 'number' : 'text'} step={['subtotal', 'gst', 'pst', 'total'].includes(field) ? '0.01' : undefined} value={field === 'subtotal' ? draft.subtotal.trim() || calculateMissingSubtotal(draft.subtotal, draft.total, draft.gst, draft.pst) : draft[field as keyof ExpenseDraft]} onChange={(event) => updateDraft(field as keyof ExpenseDraft, event.target.value)} className="w-full rounded-2xl border border-stone-300 bg-white px-4 py-3 outline-none focus:border-amber-700" /></label>)}
+      <div className="grid gap-3 sm:grid-cols-2">{[['merchant', 'Merchant'], ['date', 'Date'], ['subtotal', 'Subtotal'], ['gst', 'GST'], ['pst', 'PST (optional)'], ['total', 'Total'], ['invoiceNumber', 'Receipt number'], ['paymentMethod', 'Payment method']].map(([field, label]) => <label key={field} className="rounded-2xl bg-stone-50 p-3 ring-1 ring-stone-200"><span className="mb-2 block text-sm font-semibold">{field === 'subtotal' && !draft.subtotal.trim() && calculateMissingSubtotal(draft.subtotal, draft.total, draft.gst, draft.pst) ? 'Subtotal (calculated)' : label}</span><input type={field === 'date' ? 'date' : ['subtotal', 'gst', 'pst', 'total'].includes(field) ? 'number' : 'text'} step={['subtotal', 'gst', 'pst', 'total'].includes(field) ? '0.01' : undefined} value={field === 'subtotal' ? draft.subtotal.trim() || calculateMissingSubtotal(draft.subtotal, draft.total, draft.gst, draft.pst) : draft[field as ExpenseDraftField]} onChange={(event) => updateDraft(field as ExpenseDraftField, event.target.value)} className="w-full rounded-2xl border border-stone-300 bg-white px-4 py-3 outline-none focus:border-amber-700" /></label>)}
         <label className="rounded-2xl bg-stone-50 p-3 ring-1 ring-stone-200"><span className="mb-2 block text-sm font-semibold">Category</span><select value={draft.category} onChange={(event) => updateDraft('category', event.target.value)} className="w-full rounded-2xl border border-stone-300 bg-white px-4 py-3 outline-none">{!draft.category && <option value="">Select category</option>}{CATEGORIES.map((category) => <option key={category}>{category}</option>)}</select></label>
         <label className="rounded-2xl bg-stone-50 p-3 ring-1 ring-stone-200 sm:col-span-2"><span className="mb-2 block text-sm font-semibold">Description</span><textarea value={draft.description} onChange={(event) => updateDraft('description', event.target.value)} rows={3} className="w-full rounded-2xl border border-stone-300 bg-white px-4 py-3 outline-none" /></label>
       </div>
-      <div className="mt-5 flex flex-wrap items-center gap-3"><button type="button" disabled={isSavingExpense} onClick={() => setDraft(null)} className="rounded-2xl bg-stone-200 px-4 py-3 text-sm font-semibold text-stone-800 disabled:cursor-not-allowed disabled:opacity-50">Cancel</button><button type="button" disabled={isSavingExpense} onClick={saveExpense} className="flex items-center gap-2 rounded-2xl bg-amber-900 px-4 py-3 text-sm font-semibold text-white disabled:cursor-wait disabled:opacity-60"><CheckCircleIcon className="h-5 w-5" /> {isSavingExpense ? 'Saving…' : 'Save Expense'}</button>{draft.attachmentName && <span className="text-xs text-stone-500">Attached: {draft.attachmentName}</span>}</div>
+      <div className="mt-5 flex flex-wrap items-center gap-3"><button type="button" disabled={isSavingExpense} onClick={cancelExpenseDraft} className="rounded-2xl bg-stone-200 px-4 py-3 text-sm font-semibold text-stone-800 disabled:cursor-not-allowed disabled:opacity-50">Cancel</button><button type="button" disabled={isSavingExpense} onClick={saveExpense} className="flex items-center gap-2 rounded-2xl bg-amber-900 px-4 py-3 text-sm font-semibold text-white disabled:cursor-wait disabled:opacity-60"><CheckCircleIcon className="h-5 w-5" /> {isSavingExpense ? 'Saving…' : 'Save Expense'}</button>{draft.attachmentName && <span className="text-xs text-stone-500">Attached: {draft.attachmentName}</span>}</div>
     </section>
   )
 
@@ -921,13 +1039,11 @@ function ExpenseTracker({ expenses, onExpensesChange }: ExpenseTrackerProps) {
                   </div>
                   {expandedExpenseIds.has(expense.id) && (
                     <div id={`expense-receipt-${expense.id}`} className="mt-3">
-                      {expense.attachmentData
+                      {expense.attachmentAvailable || expense.attachmentData
                         ? <>
                       {expense.attachmentType?.startsWith('image/')
                         ? <ImageReceiptPreview expense={expense} />
-                        : <a href={expense.attachmentData} target="_blank" rel="noopener noreferrer" className="text-sm font-semibold text-amber-900 underline">
-                            Open receipt{expense.attachmentName ? `: ${expense.attachmentName}` : ''}
-                          </a>}
+                        : <FullSizeReceiptLink expense={expense} />}
                           </>
                         : <p className="text-xs text-stone-500">No receipt attached</p>}
                     </div>
