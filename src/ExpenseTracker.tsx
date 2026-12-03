@@ -10,6 +10,7 @@ import {
   loadFullSizeReceipt,
 } from './receiptThumbnailCache'
 import { getReceiptPath } from './receiptMediaPaths'
+import { withTimeout } from './asyncTimeout'
 
 export type ExpenseRecord = {
   id: string
@@ -69,16 +70,6 @@ const emptyDraft: ExpenseDraft = {
 const CLIENT_TIMEOUT_MS = 20_000
 const MAX_IMAGE_EDGE_PX = 1600
 const JPEG_QUALITY = 0.8
-
-const withTimeout = async <T,>(promise: Promise<T>, timeoutMs: number, message: string) => {
-  let timeoutId: ReturnType<typeof setTimeout> | undefined
-  const timeout = new Promise<never>((_, reject) => { timeoutId = setTimeout(() => reject(new Error(message)), timeoutMs) })
-  try {
-    return await Promise.race([promise, timeout])
-  } finally {
-    if (timeoutId) clearTimeout(timeoutId)
-  }
-}
 
 const readDataUrl = (file: File) => new Promise<string>((resolve, reject) => {
   const reader = new FileReader()
@@ -608,6 +599,7 @@ function ExpenseTracker({ expenses, onExpensesChange }: ExpenseTrackerProps) {
   const isScanning = scan !== null
   const scanInProgressRef = useRef(false)
   const savingExpenseRef = useRef(false)
+  const pendingExpenseIdentityRef = useRef<{ id: string; createdAt: string } | null>(null)
   const [isSavingExpense, setIsSavingExpense] = useState(false)
   const [processingMessage, setProcessingMessage] = useState('')
   const [receiptError, setReceiptError] = useState('')
@@ -635,6 +627,7 @@ function ExpenseTracker({ expenses, onExpensesChange }: ExpenseTrackerProps) {
     scanInProgressRef.current = true
     const isPdf = file.type === 'application/pdf'
     let previewUrl: string | null = null
+    pendingExpenseIdentityRef.current = null
     setScan({ fileName: file.name, isPdf, previewUrl, stage: 'compressing', uploadFraction: 0 })
     setReceiptError(''); setRetryFile(file); setDraft(null); setPendingReceiptData(null); setProcessingMessage('')
     try {
@@ -677,6 +670,7 @@ function ExpenseTracker({ expenses, onExpensesChange }: ExpenseTrackerProps) {
     setReceiptError('')
     setRetryFile(null)
     setPendingReceiptData(null)
+    pendingExpenseIdentityRef.current = null
     setProcessingMessage('Enter the subtotal and GST amount. PST is optional.')
     setDraft({ ...emptyDraft, category: '' })
   }
@@ -684,6 +678,7 @@ function ExpenseTracker({ expenses, onExpensesChange }: ExpenseTrackerProps) {
     setDraft(null)
     setPendingReceiptData(null)
     setRetryFile(null)
+    pendingExpenseIdentityRef.current = null
     setReceiptError('')
   }
   const saveExpense = async () => {
@@ -703,22 +698,33 @@ function ExpenseTracker({ expenses, onExpensesChange }: ExpenseTrackerProps) {
     }
     savingExpenseRef.current = true
     setIsSavingExpense(true)
+    setReceiptError('')
     try {
       const attachmentData = draft.attachmentData || pendingReceiptData || ''
       const thumbnailData = attachmentData && draft.attachmentType.startsWith('image/')
-        ? draft.thumbnailData ?? await createReceiptThumbnailDataUrl(attachmentData, draft.attachmentType)
+        ? draft.thumbnailData ?? await withTimeout(
+          createReceiptThumbnailDataUrl(attachmentData, draft.attachmentType),
+          CLIENT_TIMEOUT_MS,
+          'Preparing the receipt thumbnail timed out. Please try saving again.',
+        )
         : undefined
-      await onExpensesChange([{
+      const identity = pendingExpenseIdentityRef.current ??= {
+        id: crypto.randomUUID(),
+        createdAt: new Date().toISOString(),
+      }
+      await withTimeout(onExpensesChange([{
         ...draft,
         attachmentData,
         subtotal,
         thumbnailData,
-        id: crypto.randomUUID(),
-        createdAt: new Date().toISOString(),
-      }, ...expenses])
+        id: identity.id,
+        createdAt: identity.createdAt,
+      }, ...expenses]), CLIENT_TIMEOUT_MS, 'Saving locally is taking too long. Your receipt may still finish saving; retrying will not create a duplicate.')
+      pendingExpenseIdentityRef.current = null
       setDraft(null); setPendingReceiptData(null); setRetryFile(null); setProcessingMessage('')
     } catch (error) {
       console.error('Could not save expense locally:', error)
+      setRetryFile(null)
       setReceiptError(errorMessage(error, 'Could not save expense locally.'))
     } finally {
       savingExpenseRef.current = false

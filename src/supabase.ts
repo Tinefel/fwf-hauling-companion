@@ -1,13 +1,18 @@
 
 import { createClient } from '@supabase/supabase-js'
+import { createFetchWithTimeout } from './asyncTimeout'
 
 const supabaseUrl = 'https://ltpmorusoslwdyhqpjwe.supabase.co'
 const supabasePublishableKey = 'sb_publishable_n9nPdEW9fPcaM8JS7z0sVA_v1ey2sn2'
+const SUPABASE_REQUEST_TIMEOUT_MS = 30_000
 
 export const supabase = createClient(
   supabaseUrl,
-    supabasePublishableKey
-    )
+  supabasePublishableKey,
+  {
+    global: { fetch: createFetchWithTimeout(SUPABASE_REQUEST_TIMEOUT_MS) },
+  },
+)
 
 export const RECEIPTS_BUCKET = 'expense-receipts'
 

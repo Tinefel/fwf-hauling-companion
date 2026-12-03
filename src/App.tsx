@@ -508,6 +508,7 @@ function App() {
     await saveLocalExpenses(mergedExpenses, localExpenses, [...deletedIds])
     localExpenseChangeVersionRef.current += 1
     expensesRef.current = mergedExpenses
+    setExpenses(mergedExpenses)
     syncExpensesRef.current?.()
   }, [getLocalExpenses])
 
@@ -663,7 +664,9 @@ function App() {
       } catch (error) {
         console.error('Expense synchronization failed:', error)
         if (active) {
-          setExpensesLoadError('Could not confirm expenses with Supabase. Check your connection and try again.')
+          setExpensesLoadError(error instanceof Error
+            ? error.message
+            : 'Could not confirm expenses with Supabase. Check your connection and try again.')
         }
       } finally {
         syncing = false
