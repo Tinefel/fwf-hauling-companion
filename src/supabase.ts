@@ -16,17 +16,26 @@ let anonymousSignInPromise: Promise<void> | null = null
 export const ensureAnonymousSession = async () => {
   const { data, error } = await supabase.auth.getSession()
   if (error) throw error
-  if (data.session) return
+  if (data.session?.access_token) return
 
   if (!anonymousSignInPromise) {
     anonymousSignInPromise = supabase.auth.signInAnonymously()
-      .then(({ error: signInError }) => {
+      .then(({ data: signInData, error: signInError }) => {
         if (signInError) throw signInError
+        if (!signInData.session?.access_token) {
+          throw new Error('Anonymous sign-in did not establish an authenticated Supabase session.')
+        }
       })
       .finally(() => {
         anonymousSignInPromise = null
       })
   }
   await anonymousSignInPromise
+
+  const { data: verifiedData, error: verificationError } = await supabase.auth.getSession()
+  if (verificationError) throw verificationError
+  if (!verifiedData.session?.access_token) {
+    throw new Error('Could not verify an authenticated Supabase session. Expense synchronization was stopped.')
+  }
 }
     
