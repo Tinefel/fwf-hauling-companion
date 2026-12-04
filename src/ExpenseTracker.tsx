@@ -1041,7 +1041,7 @@ function ExpenseTracker({ expenses, onExpensesChange }: ExpenseTrackerProps) {
       <div className={`rounded-[28px] bg-white p-4 shadow-sm ring-1 ring-stone-200 sm:p-6 ${overviewExpanded ? '' : 'flex h-16 items-center py-3 sm:h-20 sm:py-4'}`}>
         <button type="button" aria-expanded={overviewExpanded} aria-controls="expense-overview-details" onClick={() => setOverviewExpanded((expanded) => !expanded)} className="relative flex w-full items-center justify-between gap-3 text-left">
           <span className="text-base font-semibold text-stone-900">Expense Overview</span>
-          <span className="flex flex-wrap items-center justify-end gap-2"><span className="rounded-full bg-stone-100 px-3 py-1 text-xs font-bold text-stone-700">{filteredExpenses.length} of {expenses.length}</span><span className="rounded-xl bg-amber-50 px-3 py-2 text-sm font-bold text-amber-950">Selected Period Total: {formatCents(filteredTotal)}</span><span aria-hidden="true" className="text-stone-500">{overviewExpanded ? '−' : '+'}</span></span>
+          <span className="flex flex-wrap items-center justify-end gap-2"><span className="rounded-full bg-stone-100 px-3 py-1 text-xs font-bold text-stone-700">{filteredExpenses.length} of {expenses.length}</span><span aria-hidden="true" className="text-stone-500">{overviewExpanded ? '−' : '+'}</span></span>
         </button>
         {overviewExpanded && <div id="expense-overview-details" className="mt-4">
         <div className="mb-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
