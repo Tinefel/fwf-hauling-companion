@@ -844,12 +844,27 @@ function ExpenseTracker({ expenses, onExpensesChange }: ExpenseTrackerProps) {
       const unavailableThumbnails: string[] = []
 
       for (const expense of quarterExpenses) {
-        if (!expense.attachmentData) {
-          unavailableReceipts.push(`${expense.merchant || 'Unnamed merchant'} (${expense.date}, expense ${expense.id})`)
-          continue
-        }
         try {
-          const attachment = attachmentFromDataUrl(expense.attachmentData, expense.attachmentType)
+          const receiptPath = expense.receiptPath
+            || (expense.attachmentAvailable || expense.attachmentName || expense.attachmentType
+              ? getReceiptPath(expense.id)
+              : null)
+          let attachment: ReturnType<typeof attachmentFromDataUrl>
+          if (expense.attachmentData) {
+            attachment = attachmentFromDataUrl(expense.attachmentData, expense.attachmentType)
+          } else {
+            if (!receiptPath) throw new Error('No local original or saved receipt path is available.')
+            const original = await loadFullSizeReceipt({
+              attachmentData: expense.attachmentData,
+              attachmentType: expense.attachmentType,
+              receiptPath,
+            })
+            attachment = {
+              bytes: new Uint8Array(await original.arrayBuffer()),
+              mimeType: original.type || expense.attachmentType,
+              blob: original,
+            }
+          }
           const digest = await sha256(attachment.bytes)
           let receipt = uniqueReceipts.get(digest)
           if (!receipt) {
@@ -875,8 +890,17 @@ function ExpenseTracker({ expenses, onExpensesChange }: ExpenseTrackerProps) {
           }
           receiptFilesByExpense.set(expense.id, receipt)
         } catch (error) {
-          unavailableReceipts.push(`${expense.merchant || 'Unnamed merchant'} (${expense.date}, expense ${expense.id}): ${errorMessage(error, 'Saved receipt data could not be read')}`)
+          unavailableReceipts.push(
+            `${expense.merchant || 'Unnamed merchant'} (${expense.date}, ${expense.attachmentName || 'receipt'}, expense ${expense.id}): ${errorMessage(error, 'Could not retrieve the original receipt.')}`,
+          )
         }
+      }
+
+      if (unavailableReceipts.length > 0) {
+        setExportError(
+          `Could not create the accountant export. Original receipts could not be retrieved for:\n${unavailableReceipts.join('\n')}`,
+        )
+        return
       }
 
       const transactionHeaders = ['Date', 'Merchant', 'Category', 'Description', 'Subtotal', 'GST', 'PST', 'Total', 'Receipt']
@@ -954,9 +978,6 @@ function ExpenseTracker({ expenses, onExpensesChange }: ExpenseTrackerProps) {
       triggerDownload(archive, zipFilename)
       setExportMessage(`ZIP download started: ${zipFilename}`)
       const exportWarnings = [
-        unavailableReceipts.length > 0
-          ? `Receipt images unavailable in the app's loaded data (not fetched from Supabase):\n${unavailableReceipts.join('\n')}`
-          : '',
         unavailableThumbnails.length > 0
           ? `Original receipts are included, but thumbnails could not be created for:\n${unavailableThumbnails.join('\n')}`
           : '',
