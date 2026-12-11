@@ -11,6 +11,13 @@ import {
 } from './receiptThumbnailCache'
 import { getReceiptPath } from './receiptMediaPaths'
 import { withTimeout } from './asyncTimeout'
+import {
+  assertAccountantExportIntegrity,
+  getExpensesForQuarter,
+  getReceiptPathsForExport,
+  getUniqueReceiptFilename,
+  validateOriginalReceipt,
+} from './accountantExport'
 
 export type ExpenseRecord = {
   id: string
@@ -463,34 +470,10 @@ function FullSizeReceiptLink({ expense }: { expense: ExpenseRecord }) {
     </>
   )
 }
-const receiptFilenamePart = (value: string) => value
-  .normalize('NFKD')
-  .replace(/[\u0300-\u036f]/g, '')
-  .replace(/[^a-zA-Z0-9._-]+/g, '-')
-  .replace(/^-+|-+$/g, '')
-  .slice(0, 60) || 'Unknown'
-const receiptExtension = (name: string, mimeType: string) => {
-  const originalExtension = /\.([a-z0-9]{1,10})$/i.exec(name)?.[1]
-  if (originalExtension) return originalExtension
-  const extensions: Record<string, string> = {
-    'image/jpeg': 'jpg',
-    'image/png': 'png',
-    'image/heic': 'heic',
-    'image/heif': 'heif',
-    'application/pdf': 'pdf',
-  }
-  return extensions[mimeType] || 'bin'
-}
 type PackagedReceipt = {
   filename: string
   isImage: boolean
   thumbnail?: { bytes: Uint8Array; width: number; height: number }
-}
-const sha256 = async (bytes: Uint8Array) => {
-  const buffer = new ArrayBuffer(bytes.byteLength)
-  new Uint8Array(buffer).set(bytes)
-  const digest = await crypto.subtle.digest('SHA-256', buffer)
-  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('')
 }
 const createReceiptThumbnail = async (blob: Blob) => {
   const url = URL.createObjectURL(blob)
@@ -801,16 +784,7 @@ function ExpenseTracker({ expenses, onExpensesChange }: ExpenseTrackerProps) {
     return true
   }))
   const filteredTotal = filteredExpenses.reduce((sum, expense) => sum + amountInCents(expense.total), 0)
-  const quarterNumber = Number(selectedQuarter.slice(1))
-  const quarterStartMonth = (quarterNumber - 1) * 3 + 1
-  const quarterStart = `${selectedQuarterYear}-${String(quarterStartMonth).padStart(2, '0')}-01`
-  const quarterEndMonth = quarterStartMonth + 3
-  const quarterEnd = quarterEndMonth > 12
-    ? `${Number(selectedQuarterYear) + 1}-01-01`
-    : `${selectedQuarterYear}-${String(quarterEndMonth).padStart(2, '0')}-01`
-  const quarterExpenses = expenses.filter((expense) => (
-    isValidExpenseDate(expense.date) && expense.date >= quarterStart && expense.date < quarterEnd
-  ))
+  const quarterExpenses = getExpensesForQuarter(expenses, selectedQuarter, selectedQuarterYear, isValidExpenseDate)
   const quarterCategories = CATEGORIES.map((category) => {
     const items = quarterExpenses.filter((expense) => canonicalCategory(expense.category) === category)
     return {
@@ -832,32 +806,34 @@ function ExpenseTracker({ expenses, onExpensesChange }: ExpenseTrackerProps) {
     setIsExporting(true)
     setExportMessage('')
     setExportError('')
+    let receiptReferenceCount = 0
+    let retrievedReceiptCount = 0
+    let receiptFailureCount = 0
     try {
       const zipFilename = `FWF_Hauling_${selectedQuarter}_${selectedQuarterYear}_Accountant_Export.zip`
       const exportZip = new JSZip()
       const receiptsFolder = exportZip.folder('Original_Receipts')
       if (!receiptsFolder) throw new Error('Could not create the original receipts folder.')
+      const referencedExpenses = quarterExpenses.filter((expense) => getReceiptPathsForExport(expense).length > 0)
+      const referencedExpenseIds = referencedExpenses.map((expense) => expense.id)
+      receiptReferenceCount = referencedExpenses.length
       const receiptFilesByExpense = new Map<string, PackagedReceipt>()
-      const uniqueReceipts = new Map<string, PackagedReceipt>()
-      const filenameCounts = new Map<string, number>()
+      const usedFilenames = new Set<string>()
       const unavailableReceipts: string[] = []
       const unavailableThumbnails: string[] = []
 
       for (const expense of quarterExpenses) {
+        const receiptPaths = getReceiptPathsForExport(expense)
+        if (receiptPaths.length === 0) continue
         try {
-          const receiptPath = expense.receiptPath
-            || (expense.attachmentAvailable || expense.attachmentName || expense.attachmentType
-              ? getReceiptPath(expense.id)
-              : null)
           let attachment: ReturnType<typeof attachmentFromDataUrl>
           if (expense.attachmentData) {
             attachment = attachmentFromDataUrl(expense.attachmentData, expense.attachmentType)
           } else {
-            if (!receiptPath) throw new Error('No local original or saved receipt path is available.')
             const original = await loadFullSizeReceipt({
-              attachmentData: expense.attachmentData,
+              attachmentData: '',
               attachmentType: expense.attachmentType,
-              receiptPath,
+              receiptPath: receiptPaths[0],
             })
             attachment = {
               bytes: new Uint8Array(await original.arrayBuffer()),
@@ -865,40 +841,39 @@ function ExpenseTracker({ expenses, onExpensesChange }: ExpenseTrackerProps) {
               blob: original,
             }
           }
-          const digest = await sha256(attachment.bytes)
-          let receipt = uniqueReceipts.get(digest)
-          if (!receipt) {
-            const originalName = expense.attachmentName.split(/[\\/]/).pop() || 'receipt'
-            const extension = receiptExtension(originalName, attachment.mimeType)
-            const datePart = isValidExpenseDate(expense.date) ? expense.date : 'Unknown_Date'
-            const baseName = `${receiptFilenamePart(datePart)}_${receiptFilenamePart(expense.merchant || 'Unknown_Merchant')}`
-            const nameKey = `${baseName}.${extension.toLowerCase()}`
-            const duplicateNumber = (filenameCounts.get(nameKey) ?? 0) + 1
-            filenameCounts.set(nameKey, duplicateNumber)
-            const suffix = duplicateNumber === 1 ? '' : `_${duplicateNumber}`
-            const filename = `${baseName}${suffix}.${extension}`
-            receiptsFolder.file(filename, attachment.bytes)
-            receipt = { filename, isImage: attachment.mimeType.startsWith('image/') }
-            if (receipt.isImage) {
-              try {
-                receipt.thumbnail = await createReceiptThumbnail(attachment.blob)
-              } catch (error) {
-                unavailableThumbnails.push(`${expense.merchant || 'Unnamed merchant'} (${expense.date}, ${expense.attachmentName || 'receipt'}): ${errorMessage(error, 'Could not create thumbnail')}`)
-              }
+          const originalName = expense.attachmentName.split(/[\\/]/).pop() || 'receipt'
+          const mimeType = attachment.mimeType || expense.attachmentType || 'application/octet-stream'
+          await validateOriginalReceipt(attachment.blob, mimeType, originalName)
+          const datePart = isValidExpenseDate(expense.date) ? expense.date : 'Unknown_Date'
+          const filename = getUniqueReceiptFilename(
+            datePart,
+            expense.merchant || 'Unknown_Merchant',
+            originalName,
+            mimeType,
+            usedFilenames,
+          )
+          receiptsFolder.file(filename, attachment.bytes)
+          const receipt: PackagedReceipt = { filename, isImage: mimeType.startsWith('image/') }
+          if (receipt.isImage) {
+            try {
+              receipt.thumbnail = await createReceiptThumbnail(attachment.blob)
+            } catch (error) {
+              unavailableThumbnails.push(`${expense.merchant || 'Unnamed merchant'} (${expense.date}, ${expense.attachmentName || 'receipt'}): ${errorMessage(error, 'Could not create thumbnail')}`)
             }
-            uniqueReceipts.set(digest, receipt)
           }
           receiptFilesByExpense.set(expense.id, receipt)
+          retrievedReceiptCount += 1
         } catch (error) {
           unavailableReceipts.push(
-            `${expense.merchant || 'Unnamed merchant'} (${expense.date}, ${expense.attachmentName || 'receipt'}, expense ${expense.id}): ${errorMessage(error, 'Could not retrieve the original receipt.')}`,
+            `${expense.merchant || 'Unnamed merchant'}, ${expense.date}, expense ID ${expense.id}: ${errorMessage(error, 'Could not retrieve the original receipt.')}`,
           )
         }
       }
 
+      receiptFailureCount = unavailableReceipts.length
       if (unavailableReceipts.length > 0) {
         setExportError(
-          `Could not create the accountant export. Original receipts could not be retrieved for:\n${unavailableReceipts.join('\n')}`,
+          `Export not created. Expenses: ${quarterExpenses.length}; receipt references: ${receiptReferenceCount}; originals retrieved: ${retrievedReceiptCount}; failures: ${receiptFailureCount}.\n${unavailableReceipts.join('\n')}`,
         )
         return
       }
@@ -906,7 +881,10 @@ function ExpenseTracker({ expenses, onExpensesChange }: ExpenseTrackerProps) {
       const transactionHeaders = ['Date', 'Merchant', 'Category', 'Description', 'Subtotal', 'GST', 'PST', 'Total', 'Receipt']
       const transactionRows = quarterExpenses.map((expense) => {
         const receipt = receiptFilesByExpense.get(expense.id)
-        const receiptLabel = !receipt
+        const hasReference = referencedExpenseIds.includes(expense.id)
+        const receiptLabel = !hasReference
+          ? 'No receipt attached'
+          : !receipt
           ? 'Receipt unavailable'
           : receipt.thumbnail
             ? 'Open full-size original'
@@ -973,10 +951,38 @@ function ExpenseTracker({ expenses, onExpensesChange }: ExpenseTrackerProps) {
       const workbookZip = await JSZip.loadAsync(spreadsheet)
       await styleWorkbookHeaders(workbookZip)
       await addWorkbookThumbnails(workbookZip, thumbnails)
-      exportZip.file('Expense_Report.xlsx', await workbookZip.generateAsync({ type: 'uint8array' }))
+      const workbookBytes = await workbookZip.generateAsync({ type: 'uint8array' })
+      exportZip.file('Expense_Report.xlsx', workbookBytes)
+      const readBackWorkbook = XLSX.read(workbookBytes, { type: 'array' })
+      const readBackIndividualSheet = readBackWorkbook.Sheets['Individual Expenses']
+      if (!readBackIndividualSheet) throw new Error('The workbook is missing the Individual Expenses worksheet.')
+      const expectedReceiptLinks = referencedExpenses.map((expense) => {
+        const receipt = receiptFilesByExpense.get(expense.id)
+        if (!receipt) throw new Error(`The original receipt for expense ${expense.id} was not packaged.`)
+        return { expenseId: expense.id, target: `Original_Receipts/${receipt.filename}` }
+      })
+      const actualReceiptLinks = referencedExpenses.map((expense) => {
+        const expenseIndex = quarterExpenses.findIndex((quarterExpense) => quarterExpense.id === expense.id)
+        const receiptCell = readBackIndividualSheet[XLSX.utils.encode_cell({ r: expenseIndex + 1, c: 8 })]
+        return { expenseId: expense.id, target: receiptCell?.l?.Target ?? '' }
+      })
+      const individualRange = readBackIndividualSheet['!ref']
+        ? XLSX.utils.decode_range(readBackIndividualSheet['!ref'])
+        : { e: { r: 0 } }
+      const archiveEntryNames = Object.keys(exportZip.files).filter((path) => !path.endsWith('/'))
+      assertAccountantExportIntegrity({
+        expenseCount: quarterExpenses.length,
+        expenseRowCount: individualRange.e.r,
+        referencedExpenseIds,
+        packagedExpenseIds: [...receiptFilesByExpense.keys()],
+        expectedReceiptLinks,
+        actualReceiptLinks,
+        archiveEntryNames,
+        worksheetNames: readBackWorkbook.SheetNames,
+      })
       const archive = await exportZip.generateAsync({ type: 'blob', compression: 'DEFLATE', compressionOptions: { level: 6 } })
       triggerDownload(archive, zipFilename)
-      setExportMessage(`ZIP download started: ${zipFilename}`)
+      setExportMessage(`Export complete. Expenses: ${quarterExpenses.length}; receipt references: ${receiptReferenceCount}; originals retrieved: ${retrievedReceiptCount}; failures: 0. ZIP download started: ${zipFilename}`)
       const exportWarnings = [
         unavailableThumbnails.length > 0
           ? `Original receipts are included, but thumbnails could not be created for:\n${unavailableThumbnails.join('\n')}`
@@ -987,7 +993,8 @@ function ExpenseTracker({ expenses, onExpensesChange }: ExpenseTrackerProps) {
       }
     } catch (error) {
       console.error('Could not export accountant files:', error)
-      setExportError(error instanceof Error ? error.message : 'Could not create the accountant export.')
+      const reason = error instanceof Error ? error.message : 'Could not create the accountant export.'
+      setExportError(`Export not created. Expenses: ${quarterExpenses.length}; receipt references: ${receiptReferenceCount}; originals retrieved: ${retrievedReceiptCount}; receipt failures: ${receiptFailureCount}. ${reason}`)
     } finally {
       setIsExporting(false)
     }
